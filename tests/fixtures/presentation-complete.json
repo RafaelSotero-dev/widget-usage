@@ -1,0 +1,33 @@
+{
+  "rate_limit": {
+    "allowed": true,
+    "primary_window": {
+      "used_percent": 37.5,
+      "limit": 40,
+      "used": 15,
+      "remaining": 25,
+      "reset_at": "2030-01-02T03:04:05Z",
+      "unknown_field": "must-not-be-displayed"
+    },
+    "secondary_window": {
+      "used_percent": 80,
+      "limit": 100,
+      "used": 80,
+      "remaining": 20,
+      "reset_after_seconds": 3600
+    }
+  },
+  "codex": {
+    "rate_limit": {
+      "primary_window": {
+        "used_percent": 50,
+        "limit": 10,
+        "used": 5,
+        "remaining": 5,
+        "reset_at": "2030-01-03T04:05:06Z"
+      }
+    }
+  },
+  "account_id": "synthetic-account-id-must-not-be-displayed",
+  "email": "synthetic@example.invalid"
+}

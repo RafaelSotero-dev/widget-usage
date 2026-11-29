@@ -1,0 +1,13 @@
+{
+  "rate_limit": {
+    "primary_window": {
+      "used_percent": 12.5,
+      "reset_after_seconds": 90
+    },
+    "secondary_window": null
+  },
+  "future_api_shape": {
+    "account_id": "not-allowed",
+    "secret": "not-allowed"
+  }
+}

@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+
+# Local runtime and user configuration
+.widget-usage/

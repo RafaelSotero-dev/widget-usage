@@ -1,0 +1,26 @@
+[Unit]
+Description=Widget Usage local usage monitor
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gjs %h/.local/share/widget-usage/service/main.js
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=widget-usage
+RuntimeDirectoryMode=0700
+StateDirectory=widget-usage
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/widget-usage %h/.config/widget-usage %t/widget-usage
+ReadWritePaths=-%h/.var/app/com.brave.Browser/config/widget-usage
+ReadWritePaths=-%h/.var/app/com.brave.Browser/data/widget-usage
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=graphical-session.target
