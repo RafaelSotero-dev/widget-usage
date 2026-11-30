@@ -34,6 +34,19 @@ jobs:
         with:
           node-version: "22.x"
 
+      - name: Install GJS for installer tests
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            gjs gir1.2-soup-3.0 libsecret-tools
+
+      - name: Verify GJS service dependencies
+        run: |
+          set -eu
+          gjs -c "imports.gi.versions.Soup = '3.0'; const { GLib, Soup } = imports.gi; let GLibUnix = null; try { GLibUnix = imports.gi.GLibUnix; } catch (_) {} if (Soup.MAJOR_VERSION !== 3) throw new Error('Soup 3 namespace unavailable'); if (!(GLibUnix && (typeof GLibUnix.signal_add === 'function' || typeof GLibUnix.signal_add_full === 'function')) && typeof GLib.unix_signal_add !== 'function' && typeof GLib.unix_signal_add_full !== 'function') throw new Error('Unix signal API unavailable');"
+          command -v secret-tool >/dev/null 2>&1
+
       - name: Check JavaScript syntax
         run: |
           set -eu
@@ -135,4 +148,6 @@ jobs:
             go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
 
       - name: Check workflows
-        run: "$RUNNER_TEMP/bin/actionlint"
+        run: |
+          set -eu
+          "$RUNNER_TEMP/bin/actionlint"

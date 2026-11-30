@@ -5,7 +5,13 @@
  * request is made and are never written to logs, cache, or IPC responses.
  */
 imports.gi.versions.Soup = '3.0';
-const { Gio, GLib, GLibUnix, Soup } = imports.gi;
+const { Gio, GLib, Soup } = imports.gi;
+let GLibUnix = null;
+try {
+    GLibUnix = imports.gi.GLibUnix;
+} catch (_) {
+    // GNOME 45 runtimes may expose Unix signal helpers through GLib only.
+}
 imports.searchPath.unshift(
     GLib.path_get_dirname(imports.system.programInvocationName));
 const Policy = imports.policy;
@@ -35,16 +41,6 @@ const stateDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'widget-usage'
 const socketPaths = [
     GLib.build_filenamev([runtimeDir, SOCKET_NAME]),
 ];
-try {
-    if (BrowserLauncher.flatpakInstalled()) {
-        socketPaths.push(GLib.build_filenamev([
-            BrowserLauncher.flatpakSocketDirectory(),
-            SOCKET_NAME,
-        ]));
-    }
-} catch (_) {
-    // A missing Flatpak installation must not prevent the normal socket.
-}
 const cachePath = GLib.build_filenamev([stateDir, 'state.json']);
 
 let state = {
@@ -532,10 +528,29 @@ function handleConnection(_listener, connection) {
     return true;
 }
 
+function configureFlatpakSocket() {
+    if (stopping)
+        return false;
+    try {
+        if (BrowserLauncher.flatpakInstalled()) {
+            if (stopping)
+                return false;
+            socketPaths.push(GLib.build_filenamev([
+                BrowserLauncher.flatpakSocketDirectory(),
+                SOCKET_NAME,
+            ]));
+        }
+    } catch (_) {
+        // A missing Flatpak installation must not prevent the normal socket.
+    }
+    return !stopping;
+}
+
 function stop() {
     if (stopping)
         return GLib.SOURCE_REMOVE;
     stopping = true;
+    BrowserLauncher.cancelActiveProcesses();
     cancelSchedule();
     refreshGate.stop();
     if (requestCancellable) {
@@ -592,9 +607,30 @@ function stop() {
     return GLib.SOURCE_REMOVE;
 }
 
+/*
+ * GLibUnix.signal_add was introduced after the GJS/GLib combination shipped
+ * by Ubuntu 24.04.  signal_add_full has the same callback contract there;
+ * prefer the newer name without requiring a newer runtime.
+ */
+function addUnixSignal(priority, signalNumber, callback) {
+    if (GLibUnix && typeof GLibUnix.signal_add === 'function')
+        return GLibUnix.signal_add(priority, signalNumber, callback);
+    if (GLibUnix && typeof GLibUnix.signal_add_full === 'function')
+        return GLibUnix.signal_add_full(priority, signalNumber, callback);
+    if (typeof GLib.unix_signal_add === 'function')
+        return GLib.unix_signal_add(priority, signalNumber, callback);
+    if (typeof GLib.unix_signal_add_full === 'function')
+        return GLib.unix_signal_add_full(priority, signalNumber, callback);
+    throw new Error('unix signal API unavailable');
+}
+
 function start() {
+    if (stopping)
+        return;
     ensureDirectory(runtimeDir);
     ensureDirectory(stateDir);
+    if (!configureFlatpakSocket() || stopping)
+        return;
     for (let index = socketPaths.length - 1; index > 0; index--) {
         try {
             ensureDirectory(GLib.path_get_dirname(socketPaths[index]));
@@ -628,8 +664,11 @@ function start() {
 }
 
 mainLoop = new GLib.MainLoop(null, false);
-GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, stop);
-GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, stop);
+addUnixSignal(GLib.PRIORITY_DEFAULT, 2, stop);
+addUnixSignal(GLib.PRIORITY_DEFAULT, 15, stop);
 start();
-mainLoop.run();
+// start() performs the initial credential lookup synchronously.  A signal
+// received during that nested loop may already have stopped the service.
+if (!stopping)
+    mainLoop.run();
 stop();
