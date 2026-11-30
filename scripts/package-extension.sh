@@ -17,6 +17,7 @@ files = (
     "metadata.json",
     "extension.js",
     "presentation.js",
+    "stylesheet.css",
     "assets/widget-usage-symbolic.svg",
 )
 

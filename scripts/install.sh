@@ -69,6 +69,8 @@ install -m 644 "$project_dir/extension/extension.js" \
     "$extension_dir/extension.js"
 install -m 644 "$project_dir/extension/presentation.js" \
     "$extension_dir/presentation.js"
+install -m 644 "$project_dir/extension/stylesheet.css" \
+    "$extension_dir/stylesheet.css"
 install -m 644 "$project_dir/extension/assets/widget-usage-symbolic.svg" \
     "$extension_dir/assets/widget-usage-symbolic.svg"
 install -m 644 "$project_dir/extension/metadata.json" \

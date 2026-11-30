@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -456,8 +457,11 @@ class StaticValidationTests(unittest.TestCase):
         self.assertIn("style_class: 'system-status-icon'", source)
         self.assertIn("widget-usage-symbolic.svg", source)
         self.assertIn("this._indicator.accessible_name = 'Widget Usage'", source)
+        self.assertIn(
+            "this._indicator.add_style_class_name('widget-usage-panel-button')",
+            source,
+        )
         self.assertNotIn("background-color", source)
-        self.assertNotIn("style_class: 'widget-usage", source)
         self.assertNotIn("Usage ⚠", source)
         self.assertIn("reply.ok", source)
         self.assertIn("browser-not-configured", source)
@@ -481,6 +485,15 @@ class StaticValidationTests(unittest.TestCase):
         self.assertTrue(all(path.attrib.get("fill") == "currentColor" for path in paths))
         self.assertNotIn("<style", contents)
         self.assertNotIn("background", contents.lower())
+
+    def test_panel_geometry_override_does_not_impose_a_theme(self):
+        stylesheet = (ROOT / "extension/stylesheet.css").read_text(encoding="utf-8")
+        self.assertIn(".panel-button.widget-usage-panel-button", stylesheet)
+        self.assertIn("-natural-hpadding: 3px", stylesheet)
+        self.assertIn("-minimum-hpadding: 3px", stylesheet)
+        declarations = re.sub(r"/\*.*?\*/", "", stylesheet, flags=re.DOTALL)
+        for forbidden in ("color:", "background", "border", "box-shadow"):
+            self.assertNotIn(forbidden, declarations)
 
     def test_browser_bridge_reports_bounded_manual_transfer_feedback(self):
         background = (ROOT / "browser-extension/background.js").read_text(
@@ -545,6 +558,7 @@ class StaticValidationTests(unittest.TestCase):
                         "metadata.json",
                         "extension.js",
                         "presentation.js",
+                        "stylesheet.css",
                     },
                 )
                 packaged_metadata = json.loads(
@@ -564,6 +578,7 @@ class StaticValidationTests(unittest.TestCase):
                         "metadata.json",
                         "extension.js",
                         "presentation.js",
+                        "stylesheet.css",
                         "assets/widget-usage-symbolic.svg",
                     },
                 )

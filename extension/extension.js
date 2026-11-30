@@ -51,6 +51,10 @@ export default class WidgetUsageExtension {
         // Do not replace it with St.Button or add inline/CSS background styling:
         // the panel should have no persistent or application-owned background.
         this._indicator.accessible_name = 'Widget Usage';
+        // Keep a compact hit area for this single, 16px status icon. The
+        // extension stylesheet changes geometry only; Shell continues to
+        // supply every visual state and color.
+        this._indicator.add_style_class_name('widget-usage-panel-button');
         this._icon = new St.Icon({
             gicon: Gio.icon_new_for_string(PANEL_INDICATOR_ICON_PATH),
             icon_size: PANEL_ICON_SIZE,

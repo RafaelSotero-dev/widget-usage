@@ -1,0 +1,14 @@
+/*
+ * The default panel button is sized for wider status controls. This extension
+ * contains one symbolic 16px icon, so reduce only its horizontal hit-area
+ * padding. Do not define colors, backgrounds, borders, or state styling:
+ * those remain under GNOME Shell theme control.
+ */
+.panel-button.widget-usage-panel-button {
+    /*
+     * GNOME Shell sizes panel buttons with these St-specific metrics. The
+     * Ordinary CSS padding does not affect that allocation.
+     */
+    -natural-hpadding: 3px;
+    -minimum-hpadding: 3px;
+}
