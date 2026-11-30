@@ -10,6 +10,21 @@ import time
 import unittest
 from pathlib import Path
 
+try:
+    from .gjs_diagnostics import (
+        BoundedStderr,
+        close_process_stderr,
+        gjs_process_failure,
+        run_gjs,
+    )
+except ImportError:
+    from gjs_diagnostics import (
+        BoundedStderr,
+        close_process_stderr,
+        gjs_process_failure,
+        run_gjs,
+    )
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -49,8 +64,9 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 cwd=ROOT,
                 env=environment,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
+            stderr_capture = BoundedStderr(process.stderr)
             socket_path = runtime / "widget-usage" / "widget-usage.sock"
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
@@ -58,9 +74,16 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                     if socket_path.exists():
                         break
                     if process.poll() is not None:
-                        self.fail("service exited before creating its socket")
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited before creating its socket"))
                     time.sleep(0.05)
-                self.assertTrue(socket_path.exists())
+                self.assertTrue(
+                    socket_path.exists(),
+                    gjs_process_failure(
+                        process, stderr_capture,
+                        "service did not create its socket"),
+                )
                 client.settimeout(2)
                 client.connect(str(socket_path))
                 process.send_signal(signal.SIGTERM)
@@ -72,6 +95,7 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=5)
+                close_process_stderr(process, stderr_capture)
 
     def test_service_rejects_oversized_ipc_frame_before_json_parsing(self):
         gjs = shutil.which("gjs")
@@ -87,17 +111,25 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 cwd=ROOT,
                 env=environment,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
+            stderr_capture = BoundedStderr(process.stderr)
             socket_path = runtime / "widget-usage" / "widget-usage.sock"
             try:
                 for _ in range(100):
                     if socket_path.exists():
                         break
                     if process.poll() is not None:
-                        self.fail("service exited before creating its socket")
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited before creating its socket"))
                     time.sleep(0.05)
-                self.assertTrue(socket_path.exists())
+                self.assertTrue(
+                    socket_path.exists(),
+                    gjs_process_failure(
+                        process, stderr_capture,
+                        "service did not create its socket"),
+                )
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                     client.settimeout(3)
                     client.connect(str(socket_path))
@@ -110,6 +142,7 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=5)
+                close_process_stderr(process, stderr_capture)
 
     def test_secret_tool_timeout_does_not_block_service_ipc_forever(self):
         gjs = shutil.which("gjs")
@@ -125,17 +158,25 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 cwd=ROOT,
                 env=environment,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
+            stderr_capture = BoundedStderr(process.stderr)
             socket_path = runtime / "widget-usage" / "widget-usage.sock"
             try:
                 for _ in range(100):
                     if socket_path.exists():
                         break
                     if process.poll() is not None:
-                        self.fail("service exited before creating its socket")
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited before creating its socket"))
                     time.sleep(0.05)
-                self.assertTrue(socket_path.exists())
+                self.assertTrue(
+                    socket_path.exists(),
+                    gjs_process_failure(
+                        process, stderr_capture,
+                        "service did not create its socket"),
+                )
                 # The socket is created before the first refresh.  Wait for
                 # the bounded helper timeout, then inspect the resulting
                 # state rather than the initial state served by the nested
@@ -155,6 +196,7 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=5)
+                close_process_stderr(process, stderr_capture)
 
     def test_subprocess_output_limit_stops_streaming_helper(self):
         gjs = shutil.which("gjs")
@@ -175,16 +217,12 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 "print(JSON.stringify(launcher.runProcess("
                 "[ARGV[1]], 1000, true, 100)));"
             )
-            result = subprocess.run(
+            result = run_gjs(
                 [gjs, "-c", source, str(ROOT / "service"), str(helper)],
                 cwd=ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
                 timeout=5,
-                check=False,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 0, "GJS invocation failed")
             self.assertEqual(
                 json.loads(result.stdout),
                 {
@@ -215,18 +253,14 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 "print(JSON.stringify(launcher.runProcess("
                 "[ARGV[1]], 1000, false)));"
             )
-            result = subprocess.run(
+            result = run_gjs(
                 [gjs, "-c", source, str(ROOT / "service"), str(helper)],
                 cwd=ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
                 timeout=5,
-                check=False,
             )
             child_pid = None
             try:
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.returncode, 0, "GJS invocation failed")
                 self.assertEqual(json.loads(result.stdout)["ok"], True)
                 for _ in range(20):
                     if pid_path.exists():
@@ -294,17 +328,25 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 cwd=ROOT,
                 env=environment,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
+            stderr_capture = BoundedStderr(process.stderr)
             socket_path = runtime / "widget-usage" / "widget-usage.sock"
             try:
                 for _ in range(100):
                     if socket_path.exists():
                         break
                     if process.poll() is not None:
-                        self.fail("service exited before creating its socket")
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited before creating its socket"))
                     time.sleep(0.05)
-                self.assertTrue(socket_path.exists())
+                self.assertTrue(
+                    socket_path.exists(),
+                    gjs_process_failure(
+                        process, stderr_capture,
+                        "service did not create its socket"),
+                )
                 started = time.monotonic()
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                     client.settimeout(3)
@@ -322,6 +364,7 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=5)
+                close_process_stderr(process, stderr_capture)
 
     def test_sensitive_data_and_resource_boundaries_are_explicit(self):
         policy = (ROOT / "service/policy.js").read_text(encoding="utf-8")
@@ -358,6 +401,9 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
         self.assertIn("session.abort()", service)
         self.assertIn("activeConnections", service)
         self.assertIn("GLibUnix.signal_add", service)
+        self.assertIn("GLibUnix.signal_add_full", service)
+        self.assertIn("GLib.unix_signal_add", service)
+        self.assertIn("GLib.unix_signal_add_full", service)
         self.assertIn("listener.close()", service)
         self.assertIn("cancelSchedule()", service)
         self.assertIn("GLib.source_remove(timeoutId)", launcher)

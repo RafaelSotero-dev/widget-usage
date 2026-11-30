@@ -13,6 +13,21 @@ import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+try:
+    from .gjs_diagnostics import (
+        BoundedStderr,
+        close_process_stderr,
+        gjs_process_failure,
+        run_gjs,
+    )
+except ImportError:
+    from gjs_diagnostics import (
+        BoundedStderr,
+        close_process_stderr,
+        gjs_process_failure,
+        run_gjs,
+    )
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -241,15 +256,25 @@ class StaticValidationTests(unittest.TestCase):
                 cwd=ROOT,
                 env=environment,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
+            stderr_capture = BoundedStderr(process.stderr)
             socket_path = runtime / "widget-usage/widget-usage.sock"
             try:
                 for _ in range(60):
                     if socket_path.exists():
                         break
+                    if process.poll() is not None:
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited before creating its socket"))
                     time.sleep(0.05)
-                self.assertTrue(socket_path.exists())
+                self.assertTrue(
+                    socket_path.exists(),
+                    gjs_process_failure(
+                        process, stderr_capture,
+                        "service did not create its socket"),
+                )
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                     connection.settimeout(3)
                     connection.connect(str(socket_path))
@@ -264,6 +289,7 @@ class StaticValidationTests(unittest.TestCase):
             finally:
                 process.terminate()
                 process.wait(timeout=5)
+                close_process_stderr(process, stderr_capture)
 
     def test_flatpak_launcher_uses_fixed_app_and_url(self):
         gjs = shutil.which("gjs")
@@ -316,15 +342,11 @@ class StaticValidationTests(unittest.TestCase):
                 "const launcher = imports.browser_launcher;"
                 "print(JSON.stringify(launcher.launch()));"
             )
-            result = subprocess.run(
+            result = run_gjs(
                 [gjs, "-c", source, str(ROOT / "service")],
                 env=environment,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 0, "GJS invocation failed")
             self.assertEqual(json.loads(result.stdout), {"ok": True})
             launch_arguments = arguments.read_text(
                 encoding="utf-8").splitlines()
@@ -353,15 +375,11 @@ class StaticValidationTests(unittest.TestCase):
                 unit_arguments[0].startswith(
                     "--unit=widget-usage-brave-reauth-"))
             environment["WIDGET_TEST_SYSTEMD_FAIL"] = "1"
-            failed = subprocess.run(
+            failed = run_gjs(
                 [gjs, "-c", source, str(ROOT / "service")],
                 env=environment,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
             )
-            self.assertEqual(failed.returncode, 0, failed.stderr)
+            self.assertEqual(failed.returncode, 0, "GJS invocation failed")
             self.assertEqual(
                 json.loads(failed.stdout),
                 {"ok": False, "error": "browser-launch-failed"},
@@ -427,19 +445,37 @@ class StaticValidationTests(unittest.TestCase):
                 env=environment,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
             )
+            first_stderr_capture = BoundedStderr(first.stderr)
             second = subprocess.Popen(
                 [gjs, "-c", source, str(ROOT / "service")],
                 env=environment,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
             )
-            first_stdout, first_stderr = first.communicate(timeout=5)
-            second_stdout, second_stderr = second.communicate(timeout=5)
-            self.assertEqual(first.returncode, 0, first_stderr)
-            self.assertEqual(second.returncode, 0, second_stderr)
+            second_stderr_capture = BoundedStderr(second.stderr)
+            try:
+                first.wait(timeout=5)
+                second.wait(timeout=5)
+                first_stdout = first.stdout.read().decode("utf-8")
+                second_stdout = second.stdout.read().decode("utf-8")
+                first_stderr_capture.finish()
+                second_stderr_capture.finish()
+            finally:
+                if first.poll() is None:
+                    first.kill()
+                    first.wait(timeout=5)
+                if second.poll() is None:
+                    second.kill()
+                    second.wait(timeout=5)
+                close_process_stderr(first, first_stderr_capture)
+                close_process_stderr(second, second_stderr_capture)
+                if first.stdout is not None:
+                    first.stdout.close()
+                if second.stdout is not None:
+                    second.stdout.close()
+            self.assertEqual(first.returncode, 0, "GJS invocation failed")
+            self.assertEqual(second.returncode, 0, "GJS invocation failed")
             self.assertEqual(json.loads(first_stdout)["ok"], True)
             self.assertEqual(json.loads(second_stdout)["ok"], True)
             launch_lines = launches.read_text(encoding="utf-8").splitlines()
@@ -520,7 +556,7 @@ class StaticValidationTests(unittest.TestCase):
             "scripts/install-browser-bridge.sh",
             "scripts/package-extension.sh",
         ])
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, "shell script validation failed")
 
     def test_declared_gnome_shell_versions_are_supported(self):
         metadata = json.loads(
@@ -636,16 +672,12 @@ for (const path of ARGV) {
 }
 print('syntax-ok');
 """
-        result = subprocess.run(
+        result = run_gjs(
             [gjs, "-c", checker, str(ROOT / "service/main.js"),
              str(ROOT / "service/policy.js"),
              str(ROOT / "service/browser_launcher.js")],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, "GJS invocation failed")
 
 
 if __name__ == "__main__":

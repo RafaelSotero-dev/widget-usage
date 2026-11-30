@@ -44,7 +44,7 @@ jobs:
       - name: Verify GJS service dependencies
         run: |
           set -eu
-          gjs -c "imports.gi.versions.Soup = '3.0'; const { Soup } = imports.gi; if (Soup.MAJOR_VERSION !== 3) throw new Error('Soup 3 namespace unavailable');"
+          gjs -c "imports.gi.versions.Soup = '3.0'; const { GLib, Soup } = imports.gi; let GLibUnix = null; try { GLibUnix = imports.gi.GLibUnix; } catch (_) {} if (Soup.MAJOR_VERSION !== 3) throw new Error('Soup 3 namespace unavailable'); if (!(GLibUnix && (typeof GLibUnix.signal_add === 'function' || typeof GLibUnix.signal_add_full === 'function')) && typeof GLib.unix_signal_add !== 'function' && typeof GLib.unix_signal_add_full !== 'function') throw new Error('Unix signal API unavailable');"
           command -v secret-tool >/dev/null 2>&1
 
       - name: Check JavaScript syntax
