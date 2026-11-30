@@ -3,6 +3,7 @@
 const NATIVE_HOST = 'com.widget_usage';
 const CHATGPT_ORIGIN = 'https://chatgpt.com';
 const MAX_TOKEN_BYTES = 16384;
+const NATIVE_RESPONSE_TIMEOUT_MILLISECONDS = 10000;
 let transferInFlight = false;
 
 const FEEDBACK = {
@@ -24,6 +25,7 @@ const FEEDBACK = {
     transferred:
         'Widget Usage token transferred; the widget should refresh shortly',
 };
+Object.freeze(FEEDBACK);
 
 function hasOnlyKeys(value, keys) {
     if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -36,7 +38,9 @@ function hasOnlyKeys(value, keys) {
 function feedback(tabId, code) {
     if (typeof tabId !== 'number')
         return;
-    const title = FEEDBACK[code] || FEEDBACK['transfer-failed'];
+    const title = Object.prototype.hasOwnProperty.call(FEEDBACK, code)
+        ? FEEDBACK[code]
+        : FEEDBACK['transfer-failed'];
     // The title is deliberately the only feedback channel: it contains
     // fixed diagnostic text and never includes browser or host errors.
     try {
@@ -93,25 +97,41 @@ function senderIsChatGPT(sender) {
 
 function sendTokenToHost(token) {
     return new Promise(resolve => {
-        chrome.runtime.sendNativeMessage(
-            NATIVE_HOST,
-            {type: 'access-token', token},
-            response => {
-                const nativeError = chrome.runtime.lastError;
-                if (nativeError) {
-                    resolve({
-                        ok: false,
-                        error: nativeErrorCode(nativeError.message),
-                    });
-                    return;
-                }
-                const error = nativeResponseError(response);
-                if (error) {
-                    resolve({ok: false, error});
-                    return;
-                }
-                resolve({ok: true});
-            });
+        let settled = false;
+        const timeoutId = setTimeout(() => {
+            settled = true;
+            resolve({ok: false, error: 'native-host-unavailable'});
+        }, NATIVE_RESPONSE_TIMEOUT_MILLISECONDS);
+        const finish = result => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timeoutId);
+            resolve(result);
+        };
+        try {
+            chrome.runtime.sendNativeMessage(
+                NATIVE_HOST,
+                {type: 'access-token', token},
+                response => {
+                    const nativeError = chrome.runtime.lastError;
+                    if (nativeError) {
+                        finish({
+                            ok: false,
+                            error: nativeErrorCode(nativeError.message),
+                        });
+                        return;
+                    }
+                    const error = nativeResponseError(response);
+                    if (error) {
+                        finish({ok: false, error});
+                        return;
+                    }
+                    finish({ok: true});
+                });
+        } catch (_) {
+            finish({ok: false, error: 'native-host-unavailable'});
+        }
     });
 }
 

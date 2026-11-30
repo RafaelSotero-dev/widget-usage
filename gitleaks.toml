@@ -1,0 +1,10 @@
+title = "Widget Usage secret scanning"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow only the exact public signing key embedded in the browser manifest."
+regexes = [
+  '''MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwtfdgJzWVuhPE1WiWKViYcDcSLTlXpVsFXzodT16hh5/\+TflFSJyjtu\+8fOQAmTkh80p6oNnw5GJ6uGvAfMNWkpyV6nOCpCB7nQebwO3lQVcLJdbR7RcSM/kSUIEu7EYqUQpiPOmVFEF7g7zghGOQZutQdOLnmboNdJC8/mRf7pYasPWijf\+zbBM6r1PhSpwPOvETu/f6mmshG7A\+E7pes1O\+pKoj76mIDQi8D/menltHvMmEB2wpzmrw4oE1VTTdxn\+ajPdnZkwRbMdC1mlLim/Ds5Ifx\+VFCpH8DTVV6HnStmWa6Xa00X2HH4YMOh/Jbz3K5Ackep4VyywB2OCdQIDAQAB''',
+]

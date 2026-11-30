@@ -167,13 +167,28 @@ class NativeHostTests(unittest.TestCase):
                 self.g_hash_table_unref = FakeCall()
                 self.g_strdup = FakeCall(1)
                 self.g_error_free = FakeCall()
+                self.g_main_loop_new = FakeCall(1)
+                self.g_main_loop_run = FakeCall()
+                self.g_main_loop_quit = FakeCall()
+                self.g_main_loop_unref = FakeCall()
+                self.g_cancellable_new = FakeCall(1)
+                self.g_cancellable_cancel = FakeCall()
+                self.g_object_unref = FakeCall()
+                self.g_timeout_add = FakeCall(1)
+                self.g_source_remove = FakeCall()
                 self.g_str_hash = object()
                 self.g_str_equal = object()
-                self.g_free = object()
+                self.g_free = FakeCall()
+
+        class FakeAsyncStore(FakeCall):
+            def __call__(self, *arguments):
+                self.calls.append(arguments)
+                arguments[6](None, 1234, None)
 
         class FakeSecret:
             def __init__(self):
-                self.secret_password_storev_sync = FakeCall(True)
+                self.secret_password_storev = FakeAsyncStore()
+                self.secret_password_store_finish = FakeCall(True)
 
         glib = FakeGlib()
         secret = FakeSecret()
@@ -183,8 +198,16 @@ class NativeHostTests(unittest.TestCase):
             side_effect=[glib, secret],
         ):
             self.assertTrue(HOST.store_token_with_libsecret("mock-not-a-secret"))
-        store_arguments = secret.secret_password_storev_sync.calls[0]
+        store_arguments = secret.secret_password_storev.calls[0]
+        self.assertEqual(len(store_arguments), 8)
+        self.assertIsNone(store_arguments[0])
+        self.assertEqual(store_arguments[1], 1)
+        self.assertIsNone(store_arguments[2])
+        self.assertEqual(store_arguments[3], b"Widget Usage access token")
         self.assertEqual(store_arguments[4], b"mock-not-a-secret")
+        self.assertEqual(store_arguments[5], 1)
+        self.assertTrue(callable(store_arguments[6]))
+        self.assertIsNone(store_arguments[7])
 
     def test_flatpak_libsecret_uses_the_complete_store_signature(self):
         class StrictStore:
@@ -197,15 +220,35 @@ class NativeHostTests(unittest.TestCase):
                 if self.argtypes is None or len(self.argtypes) != len(arguments):
                     raise TypeError("incomplete libsecret signature")
                 self.calls.append(arguments)
-                return True
+                arguments[6](None, 1234, None)
 
         class StrictSecret:
             def __init__(self):
-                self.secret_password_storev_sync = StrictStore()
+                self.secret_password_storev = StrictStore()
+                self.secret_password_store_finish = StrictFinish()
+
+        class StrictFinish:
+            def __init__(self):
+                self.argtypes = None
+                self.restype = None
+                self.calls = []
+
+            def __call__(self, *arguments):
+                if self.argtypes is None or len(self.argtypes) != 2:
+                    raise TypeError("incomplete finish signature")
+                if not isinstance(arguments[0], HOST.ctypes.c_void_p):
+                    raise TypeError("result pointer was not converted")
+                if arguments[0].value != 1234:
+                    raise ValueError("unexpected async result")
+                self.calls.append(arguments)
+                return 1
 
         glib = mock.Mock()
         glib.g_hash_table_new_full.return_value = 1
         glib.g_strdup.return_value = 1
+        glib.g_main_loop_new.return_value = 1
+        glib.g_cancellable_new.return_value = 1
+        glib.g_timeout_add.return_value = 1
         secret = StrictSecret()
         with mock.patch.object(
             HOST.ctypes,
@@ -213,9 +256,92 @@ class NativeHostTests(unittest.TestCase):
             side_effect=[glib, secret],
         ):
             self.assertTrue(HOST.store_token_with_libsecret("mock-not-a-secret"))
-        store = secret.secret_password_storev_sync
-        self.assertEqual(len(store.argtypes), 7)
+        store = secret.secret_password_storev
+        self.assertEqual(len(store.argtypes), 8)
         self.assertEqual(len(store.calls), 1)
+        store_arguments = store.calls[0]
+        self.assertIsNone(store_arguments[0])
+        self.assertEqual(store_arguments[1], 1)
+        self.assertIsNone(store_arguments[2])
+        self.assertEqual(store_arguments[3], b"Widget Usage access token")
+        self.assertEqual(store_arguments[4], b"mock-not-a-secret")
+        self.assertEqual(store_arguments[5], 1)
+        self.assertTrue(callable(store_arguments[6]))
+        self.assertIsNone(store_arguments[7])
+        self.assertEqual(len(secret.secret_password_store_finish.argtypes), 2)
+        self.assertIs(
+            secret.secret_password_store_finish.restype,
+            HOST.ctypes.c_int,
+        )
+
+    def test_flatpak_libsecret_timeout_cancels_async_store(self):
+        class FakeCall:
+            def __init__(self, result=None):
+                self.result = result
+                self.calls = []
+
+            def __call__(self, *arguments):
+                self.calls.append(arguments)
+                return self.result
+
+        class CallbackCall(FakeCall):
+            def __init__(self, callback):
+                super().__init__()
+                self.callback = callback
+
+            def __call__(self, *arguments):
+                self.calls.append(arguments)
+                return self.callback(*arguments)
+
+        class TimeoutGlib:
+            def __init__(self):
+                self.g_hash_table_new_full = FakeCall(1)
+                self.g_hash_table_insert = FakeCall()
+                self.g_hash_table_unref = FakeCall()
+                self.g_strdup = FakeCall(1)
+                self.g_error_free = FakeCall()
+                self.g_main_loop_new = FakeCall(1)
+                self.g_main_loop_run = CallbackCall(self.run_loop)
+                self.g_main_loop_quit = FakeCall()
+                self.g_main_loop_unref = FakeCall()
+                self.g_cancellable_new = FakeCall(1)
+                self.g_cancellable_cancel = CallbackCall(self.cancel)
+                self.g_object_unref = FakeCall()
+                self.g_timeout_add = CallbackCall(self.add_timeout)
+                self.g_source_remove = FakeCall()
+                self.g_str_hash = object()
+                self.g_str_equal = object()
+                self.g_free = FakeCall()
+                self.cancelled = False
+                self.timeout_callback = None
+
+            def add_timeout(self, _interval, callback, _user_data):
+                self.timeout_callback = callback
+                return 1
+
+            def run_loop(self, _loop):
+                self.timeout_callback(None)
+
+            def cancel(self, _cancellable):
+                self.cancelled = True
+
+        class NeverCompletesStore(FakeCall):
+            pass
+
+        class FakeSecret:
+            def __init__(self):
+                self.secret_password_storev = NeverCompletesStore()
+                self.secret_password_store_finish = FakeCall(True)
+
+        glib = TimeoutGlib()
+        secret = FakeSecret()
+        with mock.patch.object(
+            HOST.ctypes,
+            "CDLL",
+            side_effect=[glib, secret],
+        ):
+            self.assertFalse(HOST.store_token_with_libsecret("mock-not-a-secret"))
+        self.assertTrue(glib.cancelled)
 
     def test_stored_credential_reports_service_ack_failure_safely(self):
         with mock.patch.object(
@@ -275,6 +401,26 @@ class NativeHostTests(unittest.TestCase):
                 [b'{"command":"credentials-updated"}\n'],
             )
             self.assertNotIn(b"mock-not-a-secret", b"".join(received))
+
+    def test_ipc_response_reader_accepts_limit_and_rejects_above_limit(self):
+        readable, writable = socket.socketpair()
+        try:
+            writable.sendall(b"x" * (HOST.MAX_IPC_PAYLOAD_BYTES) + b"\n")
+            self.assertEqual(
+                HOST.read_bounded_line(readable),
+                b"x" * HOST.MAX_IPC_PAYLOAD_BYTES,
+            )
+        finally:
+            readable.close()
+            writable.close()
+
+        readable, writable = socket.socketpair()
+        try:
+            writable.sendall(b"x" * HOST.MAX_IPC_FRAME_BYTES + b"\n")
+            self.assertIsNone(HOST.read_bounded_line(readable))
+        finally:
+            readable.close()
+            writable.close()
 
     def test_flatpak_host_notifies_socket_in_app_data(self):
         with tempfile.TemporaryDirectory() as directory:

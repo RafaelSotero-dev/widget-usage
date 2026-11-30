@@ -5,7 +5,7 @@
  * request is made and are never written to logs, cache, or IPC responses.
  */
 imports.gi.versions.Soup = '3.0';
-const { Gio, GLib, Soup } = imports.gi;
+const { Gio, GLib, GLibUnix, Soup } = imports.gi;
 imports.searchPath.unshift(
     GLib.path_get_dirname(imports.system.programInvocationName));
 const Policy = imports.policy;
@@ -15,6 +15,13 @@ const ENDPOINT = 'https://chatgpt.com/backend-api/wham/usage';
 const INTERVAL_SECONDS = Policy.INTERVAL_SECONDS;
 const SOCKET_NAME = 'widget-usage.sock';
 const SECRET_ARGS = ['application', 'widget-usage', 'purpose', 'access-token'];
+const IPC_TIMEOUT_MILLISECONDS = 5000;
+const MAX_IPC_FRAME_BYTES = Policy.MAX_IPC_FRAME_BYTES;
+const MAX_IPC_PAYLOAD_BYTES = MAX_IPC_FRAME_BYTES - 1;
+const IPC_READ_CHUNK_BYTES = 1024;
+const HTTP_READ_CHUNK_BYTES = 16 * 1024;
+const HTTP_REQUEST_TIMEOUT_MILLISECONDS = 10000;
+const SECRET_TOOL_TIMEOUT_MILLISECONDS = 5000;
 const LAUNCHER_ERRORS = new Set([
     'browser-not-configured',
     'profile-not-available',
@@ -49,9 +56,14 @@ let state = {
 };
 let backoffSeconds = INTERVAL_SECONDS;
 let timerId = 0;
-let requestInFlight = false;
-let refreshQueued = false;
+const refreshGate = new Policy.RefreshGate();
 let session;
+let requestCancellable;
+let listener;
+let mainLoop;
+let stopping = false;
+let reauthenticationPending = false;
+const activeConnections = new Set();
 
 function ensureDirectory(path) {
     GLib.mkdir_with_parents(path, 0o700);
@@ -62,6 +74,15 @@ function ensureDirectory(path) {
 
 function readCache() {
     try {
+        const cacheFile = Gio.File.new_for_path(cachePath);
+        const cacheInfo = cacheFile.query_info(
+            'standard::type,standard::size,unix::mode',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        if (cacheInfo.get_file_type() !== Gio.FileType.REGULAR ||
+            (cacheInfo.get_attribute_uint32('unix::mode') & 0o077) !== 0)
+            return;
+        if (cacheInfo.get_size() > Policy.MAX_RESPONSE_BYTES)
+            return;
         const [ok, bytes] = GLib.file_get_contents(cachePath);
         if (!ok)
             return;
@@ -89,9 +110,21 @@ function writeCache() {
         lastUpdated: state.lastUpdated,
         data: state.data,
     });
+    if (contents.length > Policy.MAX_RESPONSE_BYTES)
+        return;
+    const file = Gio.File.new_for_path(cachePath);
+    try {
+        const info = file.query_info(
+            'standard::type,unix::mode',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        if (info.get_file_type() !== Gio.FileType.REGULAR ||
+            (info.get_attribute_uint32('unix::mode') & 0o077) !== 0)
+            return;
+    } catch (_) {
+        // A missing cache is safe to create below.
+    }
     try {
         GLib.file_set_contents(cachePath, contents);
-        const file = Gio.File.new_for_path(cachePath);
         file.set_attribute_uint32('unix::mode', 0o600,
             Gio.FileQueryInfoFlags.NONE, null);
     } catch (_) {
@@ -100,23 +133,27 @@ function writeCache() {
 }
 
 function readToken() {
-    try {
-        const [ok, stdout] = GLib.spawn_sync(null, ['secret-tool', 'lookup',
-            ...SECRET_ARGS], null, GLib.SpawnFlags.SEARCH_PATH, null);
-        if (!ok)
-            return null;
-        const token = imports.byteArray.toString(stdout).trim();
-        return token.length > 0 && token.length < 16384 ? token : null;
-    } catch (_) {
+    const result = BrowserLauncher.runProcess(
+        ['secret-tool', 'lookup', ...SECRET_ARGS],
+        SECRET_TOOL_TIMEOUT_MILLISECONDS, true,
+        Policy.MAX_TOKEN_BYTES + 1);
+    if (!result.ok || typeof result.output !== 'string')
         return null;
-    }
+    if (result.output.length > Policy.MAX_TOKEN_BYTES + 1)
+        return null;
+    const token = result.output.trim();
+    return Policy.isValidAccessToken(token) ? token : null;
 }
 
 function schedule(seconds) {
+    if (stopping)
+        return;
     if (timerId)
         GLib.source_remove(timerId);
     timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
         timerId = 0;
+        if (stopping)
+            return GLib.SOURCE_REMOVE;
         refresh();
         return GLib.SOURCE_REMOVE;
     });
@@ -133,117 +170,426 @@ function finishFailure(status, errorCode, retry = true) {
     state.status = status;
     state.stale = true;
     state.error = errorCode;
-    if (retry) {
+    if (retry && !stopping) {
         backoffSeconds = Policy.nextBackoff(backoffSeconds);
         schedule(backoffSeconds);
     }
 }
 
-function refresh() {
-    if (requestInFlight) {
-        refreshQueued = true;
-        return;
-    }
+function readBoundedHttpBody(stream, cancellable, callback) {
+    const chunks = [];
+    let total = 0;
+    let finished = false;
+    const finish = (body, error) => {
+        if (finished)
+            return;
+        finished = true;
+        closeHttpStream(stream);
+        callback(body, error);
+    };
+    const readNext = () => {
+        if (finished)
+            return;
+        const count = Math.min(
+            HTTP_READ_CHUNK_BYTES,
+            Policy.MAX_RESPONSE_BYTES - total + 1);
+        stream.read_bytes_async(
+            count, GLib.PRIORITY_DEFAULT, cancellable, (_stream, result) => {
+                if (finished)
+                    return;
+                try {
+                    const bytes = stream.read_bytes_finish(result);
+                    const data = bytes.get_data();
+                    if (!data || data.length === 0) {
+                        const body = new Uint8Array(total);
+                        let offset = 0;
+                        for (const chunk of chunks) {
+                            body.set(chunk, offset);
+                            offset += chunk.length;
+                        }
+                        finish(body, null);
+                        return;
+                    }
+                    if (total + data.length > Policy.MAX_RESPONSE_BYTES) {
+                        try {
+                            cancellable.cancel();
+                        } catch (_) {
+                            // The request may already have completed.
+                        }
+                        finish(null, 'response-too-large');
+                        return;
+                    }
+                    const chunk = new Uint8Array(data);
+                    chunks.push(chunk);
+                    total += chunk.length;
+                    readNext();
+                } catch (_) {
+                    finish(null, 'response-read-failed');
+                }
+            });
+    };
+    readNext();
+}
 
-    requestInFlight = true;
-    const token = readToken();
+function closeHttpStream(stream) {
+    try {
+        stream.close(null);
+    } catch (_) {
+        // The request may already have been cancelled or closed.
+    }
+}
+
+function queueReauthentication() {
+    if (reauthenticationPending)
+        return;
+    reauthenticationPending = true;
+    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+        reauthenticationPending = false;
+        if (stopping)
+            return GLib.SOURCE_REMOVE;
+        const result = BrowserLauncher.launch();
+        if (!result.ok) {
+            state.status = 'unavailable';
+            state.stale = true;
+            state.error = 'request-failed';
+        }
+        return GLib.SOURCE_REMOVE;
+    });
+}
+
+function refresh() {
+    if (stopping || !session)
+        return;
+    const requestEpoch = refreshGate.begin();
+    if (requestEpoch === null)
+        return;
+
+    let token = readToken();
     if (!token) {
-        requestInFlight = false;
+        if (refreshGate.complete(requestEpoch)) {
+            refresh();
+            return;
+        }
         finishFailure('no-credentials', 'credentials-unavailable', false);
         return;
     }
 
     const request = Soup.Message.new('GET', ENDPOINT);
     request.request_headers.append('Authorization', `Bearer ${token}`);
-    session.send_and_read_async(request, GLib.PRIORITY_DEFAULT, null,
-        (_session, result) => {
+    requestCancellable = new Gio.Cancellable();
+    const cancellable = requestCancellable;
+    let requestTimeoutId = GLib.timeout_add(
+        GLib.PRIORITY_DEFAULT,
+        HTTP_REQUEST_TIMEOUT_MILLISECONDS,
+        () => {
+            requestTimeoutId = 0;
             try {
-                const bytes = session.send_and_read_finish(result);
-                const statusCode = request.get_status();
-                if (statusCode === 401 || statusCode === 403) {
-                    finishFailure('expired', 'session-expired', false);
-                    return;
-                }
-                if (statusCode < 200 || statusCode >= 300)
-                    throw new Error('http-failure');
-                const parsed = JSON.parse(imports.byteArray.toString(bytes.get_data()));
-                const data = Policy.sanitize(parsed);
-                if (!data)
-                    throw new Error('unsupported-response');
-                state = {
-                    status: 'ok',
-                    lastUpdated: new Date().toISOString(),
-                    stale: false,
-                    error: null,
-                    data,
-                };
-                writeCache();
-                backoffSeconds = INTERVAL_SECONDS;
-                schedule(INTERVAL_SECONDS);
+                cancellable.cancel();
             } catch (_) {
-                finishFailure('unavailable', 'request-failed');
-            } finally {
-                requestInFlight = false;
-                if (refreshQueued) {
-                    refreshQueued = false;
-                    refresh();
-                }
+                // The request may already have completed.
             }
+            return GLib.SOURCE_REMOVE;
         });
+    const completeRequest = () => {
+        token = null;
+        request.request_headers.remove('Authorization');
+        if (requestTimeoutId) {
+            GLib.source_remove(requestTimeoutId);
+            requestTimeoutId = 0;
+        }
+        if (requestCancellable === cancellable)
+            requestCancellable = null;
+        if (refreshGate.complete(requestEpoch))
+            refresh();
+    };
+    try {
+        session.send_async(request, GLib.PRIORITY_DEFAULT, cancellable,
+            (_session, result) => {
+                try {
+                    if (stopping || !refreshGate.isCurrent(requestEpoch)) {
+                        completeRequest();
+                        return;
+                    }
+                    const stream = session.send_finish(result);
+                    const statusCode = request.get_status();
+                    if (statusCode === 401 || statusCode === 403) {
+                        refreshGate.markExpired(requestEpoch, statusCode);
+                        cancelSchedule();
+                        finishFailure('expired', 'session-expired', false);
+                        closeHttpStream(stream);
+                        completeRequest();
+                        return;
+                    }
+                    if (statusCode < 200 || statusCode >= 300) {
+                        closeHttpStream(stream);
+                        throw new Error('http-failure');
+                    }
+                    readBoundedHttpBody(stream, cancellable, (body, error) => {
+                        try {
+                            if (!refreshGate.isCurrent(requestEpoch))
+                                return;
+                            if (error)
+                                throw new Error(error);
+                            const parsed = JSON.parse(
+                                imports.byteArray.toString(body));
+                            const data = Policy.sanitize(parsed);
+                            if (!data)
+                                throw new Error('unsupported-response');
+                            state = {
+                                status: 'ok',
+                                lastUpdated: new Date().toISOString(),
+                                stale: false,
+                                error: null,
+                                data,
+                            };
+                            writeCache();
+                            backoffSeconds = INTERVAL_SECONDS;
+                            schedule(INTERVAL_SECONDS);
+                        } catch (_) {
+                            if (!stopping && refreshGate.isCurrent(requestEpoch))
+                                finishFailure('unavailable', 'request-failed');
+                        } finally {
+                            completeRequest();
+                        }
+                    });
+                } catch (_) {
+                    if (!stopping && refreshGate.isCurrent(requestEpoch))
+                        finishFailure('unavailable', 'request-failed');
+                    completeRequest();
+                }
+            });
+    } catch (_) {
+        if (!stopping && refreshGate.isCurrent(requestEpoch))
+            finishFailure('unavailable', 'request-failed');
+        completeRequest();
+    }
 }
 
 function responseFor(command) {
     if (command === 'get_state')
-        return {ok: true, state};
+        return {ok: true, state: Policy.publicState(state)};
     if (command === 'refresh') {
         refresh();
-        return {ok: true, state};
+        return {ok: true, state: Policy.publicState(state)};
     }
     if (command === 'credentials-updated') {
         cancelSchedule();
         backoffSeconds = INTERVAL_SECONDS;
+        refreshGate.credentialsUpdated();
+        if (requestCancellable) {
+            try {
+                requestCancellable.cancel();
+            } catch (_) {
+                // The previous request may already have completed.
+            }
+        }
         refresh();
         return {ok: true, state: {status: 'refresh-scheduled'}};
     }
     if (command === 'reauthenticate') {
-        const result = BrowserLauncher.launch();
-        if (result.ok) {
-            return {
-                ok: true,
-                state: {status: 'manual-reauthentication-started'},
-            };
-        }
+        if (!BrowserLauncher.hasConfiguredBrowser())
+            return {ok: false, error: 'browser-not-configured'};
+        queueReauthentication();
         return {
-            ok: false,
-            error: LAUNCHER_ERRORS.has(result.error)
-                ? result.error
-                : 'browser-launch-failed',
+            ok: true,
+            state: {status: 'manual-reauthentication-started'},
         };
     }
     return null;
 }
 
+/*
+ * Read a newline-delimited IPC frame without asking GIO to allocate an
+ * unbounded line. At most MAX_IPC_PAYLOAD_BYTES plus one delimiter byte is
+ * retained, and an oversized frame is rejected before JSON.parse().
+ */
+function readBoundedLine(stream, cancellable, callback) {
+    const bytes = [];
+    let finished = false;
+    const finish = (line, error) => {
+        if (finished)
+            return;
+        finished = true;
+        callback(line, error);
+    };
+    const readNext = () => {
+        if (finished)
+            return;
+        const count = Math.min(
+            IPC_READ_CHUNK_BYTES,
+            MAX_IPC_PAYLOAD_BYTES - bytes.length + 1);
+        stream.read_bytes_async(
+            count, GLib.PRIORITY_DEFAULT, cancellable, (_stream, result) => {
+                if (finished)
+                    return;
+                try {
+                    const chunk = stream.read_bytes_finish(result);
+                    const data = chunk.get_data();
+                    if (!data || data.length === 0) {
+                        finish(null, 'incomplete-frame');
+                        return;
+                    }
+                    for (const byte of data) {
+                        if (byte === 10) {
+                            if (bytes[bytes.length - 1] === 13)
+                                bytes.pop();
+                            finish(imports.byteArray.toString(
+                                new Uint8Array(bytes)), null);
+                            return;
+                        }
+                        bytes.push(byte);
+                        if (bytes.length > MAX_IPC_PAYLOAD_BYTES) {
+                            finish(null, 'frame-too-large');
+                            return;
+                        }
+                    }
+                    readNext();
+                } catch (_) {
+                    finish(null, 'read-failed');
+                }
+            });
+    };
+    readNext();
+}
+
 function handleConnection(_listener, connection) {
-    const input = new Gio.DataInputStream({base_stream: connection.get_input_stream()});
-    const output = connection.get_output_stream();
-    input.read_line_async(GLib.PRIORITY_DEFAULT, null, (_stream, result) => {
+    if (stopping) {
         try {
-            const [line] = input.read_line_finish_utf8(result);
-            if (!line || line.length > 4096)
-                throw new Error('invalid-message');
-            const message = JSON.parse(line);
-            if (!Policy.isValidIpcMessage(message))
-                throw new Error('invalid-message');
-            const response = responseFor(message.command);
-            if (!response)
-                throw new Error('invalid-message');
-            output.write_all(`${JSON.stringify(response)}\n`, null);
+            connection.close(null);
         } catch (_) {
-            output.write_all('{"ok":false,"error":"invalid-message"}\n', null);
+            // The peer may have closed the socket already.
         }
-        connection.close(null);
-    });
+        return true;
+    }
+    const input = connection.get_input_stream();
+    const output = connection.get_output_stream();
+    const context = {
+        connection,
+        closed: false,
+        timeoutId: 0,
+        readCancellable: new Gio.Cancellable(),
+    };
+    activeConnections.add(context);
+    const closeConnection = () => {
+        if (context.closed)
+            return;
+        context.closed = true;
+        activeConnections.delete(context);
+        if (context.timeoutId) {
+            GLib.source_remove(context.timeoutId);
+            context.timeoutId = 0;
+        }
+        try {
+            context.readCancellable.cancel();
+        } catch (_) {
+            // The read may already have completed.
+        }
+        try {
+            connection.close(null);
+        } catch (_) {
+            // The peer may have closed the socket already.
+        }
+    };
+    context.timeoutId = GLib.timeout_add(
+        GLib.PRIORITY_DEFAULT,
+        IPC_TIMEOUT_MILLISECONDS,
+        () => {
+            context.timeoutId = 0;
+            closeConnection();
+            return GLib.SOURCE_REMOVE;
+        });
+    try {
+        readBoundedLine(input, context.readCancellable, (line, error) => {
+            if (context.closed)
+                return;
+            try {
+                if (error || !line)
+                    throw new Error('invalid-message');
+                const message = JSON.parse(line);
+                if (!Policy.isValidIpcMessage(message))
+                    throw new Error('invalid-message');
+                const response = responseFor(message.command);
+                if (!response)
+                    throw new Error('invalid-message');
+                const serialized = JSON.stringify(response);
+                if (!Policy.fitsIpcFrame(serialized))
+                    throw new Error('response-too-large');
+                output.write_all(`${serialized}\n`, context.readCancellable);
+            } catch (_) {
+                try {
+                    output.write_all(
+                        '{"ok":false,"error":"invalid-message"}\n',
+                        context.readCancellable);
+                } catch (_) {
+                    // The peer may have gone away; still release the connection.
+                }
+            }
+            closeConnection();
+        });
+    } catch (_) {
+        closeConnection();
+    }
     return true;
+}
+
+function stop() {
+    if (stopping)
+        return GLib.SOURCE_REMOVE;
+    stopping = true;
+    cancelSchedule();
+    refreshGate.stop();
+    if (requestCancellable) {
+        try {
+            requestCancellable.cancel();
+        } catch (_) {
+            // The request may already have completed.
+        }
+        requestCancellable = null;
+    }
+    if (session) {
+        try {
+            session.abort();
+        } catch (_) {
+            // Soup may already have disposed the session.
+        }
+        session = null;
+    }
+    for (const context of [...activeConnections]) {
+        try {
+            context.connection.close(null);
+        } catch (_) {
+            // The peer may have closed the socket already.
+        }
+        context.closed = true;
+        if (context.timeoutId) {
+            GLib.source_remove(context.timeoutId);
+            context.timeoutId = 0;
+        }
+        activeConnections.delete(context);
+    }
+    if (listener) {
+        try {
+            listener.stop();
+        } catch (_) {
+            // Stopping an already stopped listener is harmless.
+        }
+        try {
+            listener.close();
+        } catch (_) {
+            // The listener may already have been closed by the runtime.
+        }
+        listener = null;
+    }
+    for (const path of socketPaths) {
+        try {
+            GLib.unlink(path);
+        } catch (_) {
+            // The runtime directory may already have removed the socket.
+        }
+    }
+    if (mainLoop)
+        mainLoop.quit();
+    return GLib.SOURCE_REMOVE;
 }
 
 function start() {
@@ -265,7 +611,7 @@ function start() {
             // Socket did not exist.
         }
     }
-    const listener = new Gio.SocketService();
+    listener = new Gio.SocketService();
     for (const path of socketPaths) {
         listener.add_address(
             Gio.UnixSocketAddress.new(path),
@@ -281,5 +627,9 @@ function start() {
     refresh();
 }
 
+mainLoop = new GLib.MainLoop(null, false);
+GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, stop);
+GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, stop);
 start();
-new GLib.MainLoop(null, false).run();
+mainLoop.run();
+stop();

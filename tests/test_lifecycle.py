@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LifecycleAndGuardrailTests(unittest.TestCase):
+    def _service_environment(self, root, helper):
+        home = root / "home"
+        runtime = root / "runtime"
+        state = root / "state"
+        binary = root / "bin"
+        for directory in (home, runtime, state, binary):
+            directory.mkdir(mode=0o700)
+        secret_tool = binary / "secret-tool"
+        secret_tool.write_text(helper, encoding="utf-8")
+        secret_tool.chmod(0o700)
+        environment = os.environ.copy()
+        environment.update({
+            "HOME": str(home),
+            "PATH": f"{binary}:/usr/bin:/bin",
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_RUNTIME_DIR": str(runtime),
+            "XDG_STATE_HOME": str(state),
+        })
+        return environment, runtime
+
+    def test_gjs_service_closes_socket_and_pending_client_on_sigterm(self):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            environment, runtime = self._service_environment(
+                root, "#!/bin/sh\nexit 1\n")
+            process = subprocess.Popen(
+                [gjs, str(ROOT / "service/main.js")],
+                cwd=ROOT,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            socket_path = runtime / "widget-usage" / "widget-usage.sock"
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                for _ in range(100):
+                    if socket_path.exists():
+                        break
+                    if process.poll() is not None:
+                        self.fail("service exited before creating its socket")
+                    time.sleep(0.05)
+                self.assertTrue(socket_path.exists())
+                client.settimeout(2)
+                client.connect(str(socket_path))
+                process.send_signal(signal.SIGTERM)
+                process.wait(timeout=5)
+                self.assertEqual(process.returncode, 0)
+                self.assertFalse(socket_path.exists())
+            finally:
+                client.close()
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def test_service_rejects_oversized_ipc_frame_before_json_parsing(self):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            environment, runtime = self._service_environment(
+                root, "#!/bin/sh\nexit 1\n")
+            process = subprocess.Popen(
+                [gjs, str(ROOT / "service/main.js")],
+                cwd=ROOT,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            socket_path = runtime / "widget-usage" / "widget-usage.sock"
+            try:
+                for _ in range(100):
+                    if socket_path.exists():
+                        break
+                    if process.poll() is not None:
+                        self.fail("service exited before creating its socket")
+                    time.sleep(0.05)
+                self.assertTrue(socket_path.exists())
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(3)
+                    client.connect(str(socket_path))
+                    client.sendall(b"{" + b"a" * 5000 + b"}\n")
+                    self.assertEqual(
+                        client.recv(4096),
+                        b'{"ok":false,"error":"invalid-message"}\n',
+                    )
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+
+    def test_secret_tool_timeout_does_not_block_service_ipc_forever(self):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            environment, runtime = self._service_environment(
+                root, "#!/bin/sh\nexec sleep 30\n")
+            process = subprocess.Popen(
+                [gjs, str(ROOT / "service/main.js")],
+                cwd=ROOT,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            socket_path = runtime / "widget-usage" / "widget-usage.sock"
+            try:
+                for _ in range(100):
+                    if socket_path.exists():
+                        break
+                    if process.poll() is not None:
+                        self.fail("service exited before creating its socket")
+                    time.sleep(0.05)
+                self.assertTrue(socket_path.exists())
+                # The socket is created before the first refresh.  Wait for
+                # the bounded helper timeout, then inspect the resulting
+                # state rather than the initial state served by the nested
+                # helper loop.
+                time.sleep(6)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(8)
+                    client.connect(str(socket_path))
+                    client.sendall(b'{"command":"get_state"}\n')
+                    self.assertEqual(
+                        client.recv(4096),
+                        b'{"ok":true,"state":{"status":"no-credentials",'
+                        b'"lastUpdated":null,"stale":true,'
+                        b'"error":"credentials-unavailable","data":null}}\n',
+                    )
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+
+    def test_subprocess_output_limit_stops_streaming_helper(self):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            helper = root / "large-output"
+            helper.write_text(
+                "#!/bin/sh\nhead -c 1000000 /dev/zero\n",
+                encoding="utf-8",
+            )
+            helper.chmod(0o700)
+            source = (
+                "imports.searchPath.unshift(ARGV[0]);"
+                "const launcher = imports.browser_launcher;"
+                "print(JSON.stringify(launcher.runProcess("
+                "[ARGV[1]], 1000, true, 100)));"
+            )
+            result = subprocess.run(
+                [gjs, "-c", source, str(ROOT / "service"), str(helper)],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout),
+                {
+                    "ok": False,
+                    "output": None,
+                    "timedOut": False,
+                    "outputTooLarge": True,
+                },
+            )
+
+    def test_process_group_cleanup_kills_reparented_background_child(self):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pid_path = root / "child.pid"
+            helper = root / "background-child"
+            helper.write_text(
+                f"#!/bin/sh\nsleep 30 &\necho $! > {pid_path}\nexit 0\n",
+                encoding="utf-8",
+            )
+            helper.chmod(0o700)
+            source = (
+                "imports.searchPath.unshift(ARGV[0]);"
+                "const launcher = imports.browser_launcher;"
+                "print(JSON.stringify(launcher.runProcess("
+                "[ARGV[1]], 1000, false)));"
+            )
+            result = subprocess.run(
+                [gjs, "-c", source, str(ROOT / "service"), str(helper)],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            child_pid = None
+            try:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["ok"], True)
+                for _ in range(20):
+                    if pid_path.exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(pid_path.exists())
+                child_pid = int(pid_path.read_text(encoding="ascii"))
+                for _ in range(20):
+                    if not Path(f"/proc/{child_pid}").exists():
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(Path(f"/proc/{child_pid}").exists())
+            finally:
+                if child_pid is not None and Path(f"/proc/{child_pid}").exists():
+                    os.kill(child_pid, signal.SIGKILL)
+
+    def test_reauthentication_ack_precedes_slow_launcher_checks(self):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            binary = root / "bin"
+            binary.mkdir(mode=0o700)
+            (binary / "secret-tool").write_text(
+                "#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (binary / "secret-tool").chmod(0o700)
+            brave = binary / "brave"
+            brave.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            brave.chmod(0o700)
+            systemd_run = binary / "systemd-run"
+            systemd_run.write_text(
+                "#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+            systemd_run.chmod(0o700)
+            profile = home / ".config/widget-usage/profiles/brave"
+            profile.mkdir(mode=0o700, parents=True)
+            config_dir = home / ".config/widget-usage"
+            config_dir.mkdir(mode=0o700, exist_ok=True)
+            config = config_dir / "config.json"
+            config.write_text(
+                json.dumps({
+                    "browserExecutable": str(brave),
+                    "profileDirectory": str(profile),
+                }),
+                encoding="utf-8",
+            )
+            config.chmod(0o600)
+            environment = os.environ.copy()
+            environment.update({
+                "HOME": str(home),
+                "PATH": f"{binary}:/usr/bin:/bin",
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "XDG_STATE_HOME": str(state),
+            })
+            process = subprocess.Popen(
+                [gjs, str(ROOT / "service/main.js")],
+                cwd=ROOT,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            socket_path = runtime / "widget-usage" / "widget-usage.sock"
+            try:
+                for _ in range(100):
+                    if socket_path.exists():
+                        break
+                    if process.poll() is not None:
+                        self.fail("service exited before creating its socket")
+                    time.sleep(0.05)
+                self.assertTrue(socket_path.exists())
+                started = time.monotonic()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(3)
+                    client.connect(str(socket_path))
+                    client.sendall(b'{"command":"reauthenticate"}\n')
+                    response = client.recv(4096)
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2)
+                self.assertEqual(
+                    response,
+                    b'{"ok":true,"state":'
+                    b'{"status":"manual-reauthentication-started"}}\n',
+                )
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+
+    def test_sensitive_data_and_resource_boundaries_are_explicit(self):
+        policy = (ROOT / "service/policy.js").read_text(encoding="utf-8")
+        service = (ROOT / "service/main.js").read_text(encoding="utf-8")
+        launcher = (
+            ROOT / "service/browser_launcher.js"
+        ).read_text(encoding="utf-8")
+        extension = (ROOT / "extension/extension.js").read_text(encoding="utf-8")
+        background = (
+            ROOT / "browser-extension/background.js"
+        ).read_text(encoding="utf-8")
+        content = (
+            ROOT / "browser-extension/content.js"
+        ).read_text(encoding="utf-8")
+        host = (
+            ROOT / "native-host/widget-usage-host.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("FORBIDDEN_FIELDS", policy)
+        self.assertIn("publicState", policy)
+        self.assertIn("MAX_RESPONSE_BYTES", policy)
+        self.assertIn("MAX_IPC_FRAME_BYTES", policy)
+        self.assertIn("fitsIpcFrame", policy)
+        self.assertIn("RefreshGate", policy)
+        self.assertIn("request.request_headers.remove('Authorization')", service)
+        self.assertIn("SECRET_TOOL_TIMEOUT_MILLISECONDS", service)
+        self.assertIn("BrowserLauncher.runProcess", service)
+        self.assertIn("read_bytes_async", service)
+        self.assertIn("send_async", service)
+        self.assertIn("HTTP_REQUEST_TIMEOUT_MILLISECONDS", service)
+        self.assertIn("Policy.MAX_RESPONSE_BYTES - total + 1", service)
+        self.assertIn("MAX_IPC_FRAME_BYTES", service)
+        self.assertNotIn("read_line_async", service)
+        self.assertIn("session.abort()", service)
+        self.assertIn("activeConnections", service)
+        self.assertIn("GLibUnix.signal_add", service)
+        self.assertIn("listener.close()", service)
+        self.assertIn("cancelSchedule()", service)
+        self.assertIn("GLib.source_remove(timeoutId)", launcher)
+        self.assertIn("process.force_exit()", launcher)
+        self.assertIn("process.wait(null)", launcher)
+        self.assertIn("outputTooLarge", launcher)
+        self.assertIn("read_bytes_async", launcher)
+        self.assertIn("hasConfiguredBrowser", launcher)
+        self.assertIn("setsid", launcher)
+        self.assertIn("killProcessGroup", launcher)
+        self.assertNotIn("processChildren", launcher)
+        self.assertNotIn("processTree", launcher)
+        self.assertIn("this._pendingRequests", extension)
+        self.assertIn("this._signalConnections", extension)
+        self.assertIn("object.disconnect(signalId)", extension)
+        self.assertIn("GLib.source_remove(this._timerId)", extension)
+        self.assertIn("_cancelReauthenticationWindowCheck()", extension)
+        self.assertIn("this._closeRequest(operation)", extension)
+        self.assertIn("operation.cancellable.cancel()", extension)
+        self.assertIn("operation.connection.close(null)", extension)
+        self.assertIn("clearTimeout(timeoutId)", background)
+        self.assertIn("MAX_SESSION_RESPONSE_BYTES", content)
+        self.assertIn("AbortController", content)
+        self.assertIn("SESSION_FETCH_TIMEOUT_MILLISECONDS", content)
+        self.assertIn("reader.cancel()", content)
+        self.assertIn("read_bytes_async", extension)
+        self.assertNotIn("read_line_async", extension)
+        self.assertIn("glib.g_free.argtypes", host)
+        self.assertIn("glib.g_free.restype", host)
+        self.assertIn("token = None", host)
+
+        # Implementation code must not have an ad-hoc logging channel that
+        # could accidentally receive a token, cookie, or raw API response.
+        for source in (service, extension, background, content):
+            self.assertNotIn("console.", source)
+        self.assertNotIn("print(", service)
+        self.assertNotIn("print(", host)
+
+
+if __name__ == "__main__":
+    unittest.main()

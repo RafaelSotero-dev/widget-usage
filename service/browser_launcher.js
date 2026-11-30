@@ -39,6 +39,230 @@ const BRAVE_EXECUTABLE_NAMES = new Set([
     'brave-browser-nightly',
     'brave-browser-stable',
 ]);
+const PROCESS_GROUP_LAUNCHER_PATHS = ['/usr/bin/setsid', '/bin/setsid'];
+const PROCESS_GROUP_KILL_PATHS = ['/usr/bin/kill', '/bin/kill'];
+
+/*
+ * GJS's Gio.SubprocessLauncher does not expose a child-setup hook on the
+ * supported runtime.  Start fixed argv vectors through setsid instead: the
+ * spawned command becomes the process-group/session leader, and timeout
+ * cleanup can target the negative process-group id without scanning /proc or
+ * invoking a shell.
+ */
+function fixedExecutable(paths) {
+    for (const path of paths) {
+        try {
+            const info = Gio.File.new_for_path(path).query_info(
+                'standard::type,unix::mode',
+                Gio.FileQueryInfoFlags.NONE,
+                null);
+            if (info.get_file_type() === Gio.FileType.REGULAR &&
+                (info.get_attribute_uint32('unix::mode') & 0o111) !== 0)
+                return path;
+        } catch (_) {
+            // Try the other fixed system path.
+        }
+    }
+    return null;
+}
+
+function processGroupArguments(argv) {
+    const launcher = fixedExecutable(PROCESS_GROUP_LAUNCHER_PATHS);
+    return launcher ? [launcher, ...argv] : null;
+}
+
+/*
+ * Run fixed helper commands without allowing a broken helper to block the
+ * service forever.  Output is captured only for the Secret Service lookup
+ * and is never returned to callers unless the caller explicitly asks for it.
+ */
+function runProcess(
+    argv, timeoutMilliseconds, captureOutput = false, maxOutputBytes = 16 * 1024 + 1) {
+    let process = null;
+    let processGroupId = null;
+    let cancellable = null;
+    let loop = null;
+    let timeoutId = 0;
+    let processDone = false;
+    let outputDone = !captureOutput;
+    let timedOut = false;
+    let outputTooLarge = false;
+    let operationStarted = false;
+    const outputBytes = [];
+    let outputSize = 0;
+    const processArgv = processGroupArguments(argv);
+    if (!processArgv)
+        return {ok: false, output: null, timedOut: false, outputTooLarge: false};
+
+    try {
+        const flags = captureOutput
+            ? Gio.SubprocessFlags.STDOUT_PIPE |
+              Gio.SubprocessFlags.STDERR_SILENCE
+            : Gio.SubprocessFlags.STDOUT_SILENCE |
+              Gio.SubprocessFlags.STDERR_SILENCE;
+        process = new Gio.Subprocess({argv: processArgv, flags});
+        process.init(null);
+        processGroupId = Number(process.get_identifier());
+        cancellable = new Gio.Cancellable();
+        loop = new GLib.MainLoop(null, false);
+        const stopProcess = () => {
+            terminateProcessGroup(process, cancellable, processGroupId);
+        };
+        const maybeQuit = () => {
+            if (processDone && outputDone)
+                loop.quit();
+        };
+
+        timeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            timeoutMilliseconds,
+            () => {
+                if (processDone && outputDone)
+                    return GLib.SOURCE_REMOVE;
+                timeoutId = 0;
+                timedOut = true;
+                stopProcess();
+                loop.quit();
+                return GLib.SOURCE_REMOVE;
+            });
+
+        try {
+            process.wait_async(cancellable, (_process, result) => {
+                if (processDone)
+                    return;
+                try {
+                    process.wait_finish(result);
+                } catch (_) {
+                    // The fixed error is reported below.
+                }
+                processDone = true;
+                maybeQuit();
+            });
+            operationStarted = true;
+        } catch (_) {
+            stopProcess();
+        }
+
+        if (captureOutput && operationStarted) {
+            const stream = process.get_stdout_pipe();
+            const readNext = () => {
+                if (outputDone || timedOut)
+                    return;
+                const count = Math.min(
+                    4096, maxOutputBytes - outputSize + 1);
+                stream.read_bytes_async(
+                    count, GLib.PRIORITY_DEFAULT, cancellable,
+                    (_stream, result) => {
+                        if (outputDone || timedOut)
+                            return;
+                        try {
+                            const chunk = stream.read_bytes_finish(result);
+                            const data = chunk.get_data();
+                            if (!data || data.length === 0) {
+                                outputDone = true;
+                                maybeQuit();
+                                return;
+                            }
+                            if (outputSize + data.length > maxOutputBytes) {
+                                outputTooLarge = true;
+                                outputDone = true;
+                                stopProcess();
+                                maybeQuit();
+                                return;
+                            }
+                            for (const byte of data)
+                                outputBytes.push(byte);
+                            outputSize += data.length;
+                            readNext();
+                        } catch (_) {
+                            outputDone = true;
+                            stopProcess();
+                            maybeQuit();
+                        }
+                    });
+            };
+            readNext();
+        }
+        loop.run();
+    } catch (_) {
+        // The caller receives only a fixed failure result.
+    } finally {
+        if (timeoutId)
+            GLib.source_remove(timeoutId);
+        if (process) {
+            terminateProcessGroup(process, cancellable, processGroupId);
+            try {
+                if (!processDone)
+                    process.wait(null);
+            } catch (_) {
+                // There may be no child left to reap.
+            }
+        }
+    }
+
+    let output = null;
+    if (!timedOut && !outputTooLarge && outputDone) {
+        try {
+            output = imports.byteArray.toString(new Uint8Array(outputBytes));
+        } catch (_) {
+            output = null;
+        }
+    }
+    return {
+        ok: Boolean(process && processDone && outputDone &&
+            !timedOut && !outputTooLarge &&
+            process.get_if_exited() && process.get_exit_status() === 0),
+        output,
+        timedOut,
+        outputTooLarge,
+    };
+}
+
+function runQuiet(argv, timeoutMilliseconds) {
+    return runProcess(argv, timeoutMilliseconds, false);
+}
+
+function killProcessGroup(pid) {
+    const executable = fixedExecutable(PROCESS_GROUP_KILL_PATHS);
+    if (!executable)
+        return;
+    try {
+        const killer = new Gio.Subprocess({
+            argv: [executable, '-KILL', '--', `-${pid}`],
+            flags: Gio.SubprocessFlags.STDOUT_SILENCE |
+                Gio.SubprocessFlags.STDERR_SILENCE,
+        });
+        killer.init(null);
+        killer.wait(null);
+    } catch (_) {
+        // The group may already have exited.
+    }
+}
+
+function terminateProcessGroup(
+    process, cancellable = null, processGroupId = null) {
+    if (cancellable) {
+        try {
+            cancellable.cancel();
+        } catch (_) {
+            // The helper may already have exited.
+        }
+    }
+    try {
+        let pid = processGroupId;
+        if (!Number.isSafeInteger(pid) || pid <= 0)
+            pid = Number(process.get_identifier());
+        if (Number.isSafeInteger(pid) && pid > 0)
+            killProcessGroup(pid);
+    } catch (_) {
+        // Some mocked subprocesses do not expose an identifier.
+    }
+    try {
+        process.force_exit();
+    } catch (_) {
+        // The helper may already have exited.
+    }
+}
 
 function configDirectory() {
     return GLib.build_filenamev([
@@ -183,18 +407,10 @@ function validateExecutable(path) {
 
 function flatpakAppInstalled(flatpakExecutable) {
     for (const scope of ['--user', '--system']) {
-        try {
-            const [, , , status] = GLib.spawn_sync(
-                null,
-                [flatpakExecutable, 'info', scope, FLATPAK_APP_ID],
-                null,
-                GLib.SpawnFlags.SEARCH_PATH,
-                null);
-            if (status === 0)
-                return true;
-        } catch (_) {
-            // Try the other installation scope.
-        }
+        const result = runQuiet(
+            [flatpakExecutable, 'info', scope, FLATPAK_APP_ID], 5000);
+        if (result.ok)
+            return true;
     }
     return false;
 }
@@ -270,6 +486,39 @@ function readConfig() {
     };
 }
 
+/*
+ * This preflight deliberately performs only bounded local filesystem checks.
+ * The executable/profile validation and systemd/Flatpak probes remain in the
+ * deferred launch path so an IPC request can be acknowledged first.
+ */
+function hasConfiguredBrowser() {
+    try {
+        if (!ensurePrivateDirectory(configDirectory()))
+            return false;
+        const file = Gio.File.new_for_path(
+            GLib.build_filenamev([configDirectory(), CONFIG_FILE_NAME]));
+        const contents = validateConfigFile(file);
+        if (contents === null)
+            return false;
+        const config = JSON.parse(contents);
+        if (!config || typeof config !== 'object' || Array.isArray(config))
+            return false;
+        const keys = Object.keys(config);
+        if (keys.length !== 2 ||
+            !keys.includes('browserExecutable') ||
+            !keys.includes('profileDirectory'))
+            return false;
+        if (!isSafePathString(config.browserExecutable))
+            return false;
+        const flatpak = GLib.path_get_basename(config.browserExecutable) ===
+            FLATPAK_EXECUTABLE_NAME;
+        const profileBase = flatpak ? flatpakProfileRoot() : profileRoot();
+        return isDedicatedProfilePath(config.profileDirectory, profileBase);
+    } catch (_) {
+        return false;
+    }
+}
+
 function prepareProfileDirectory(path, flatpak) {
     const root = flatpak ? flatpakProfileRoot() : profileRoot();
     if (!ensurePrivateDirectory(root))
@@ -317,7 +566,7 @@ function graphicalEnvironmentArguments() {
     return arguments;
 }
 
-function waitForProcess(process) {
+function waitForProcess(process, processGroupId) {
     const loop = new GLib.MainLoop(null, false);
     let completed = false;
     let timedOut = false;
@@ -327,12 +576,9 @@ function waitForProcess(process) {
         () => {
             if (completed)
                 return GLib.SOURCE_REMOVE;
+            timeoutId = 0;
             timedOut = true;
-            try {
-                process.force_exit();
-            } catch (_) {
-                // The process may have exited between the timeout and force_exit.
-            }
+            terminateProcessGroup(process, null, processGroupId);
             loop.quit();
             return GLib.SOURCE_REMOVE;
         });
@@ -352,15 +598,23 @@ function waitForProcess(process) {
 
     if (timeoutId)
         GLib.source_remove(timeoutId);
-    if (timedOut)
+    if (timedOut) {
+        terminateProcessGroup(process, null, processGroupId);
+        try {
+            process.wait(null);
+        } catch (_) {
+            // The asynchronous wait may already have reaped the child.
+        }
         return {ok: false, error: 'browser-launch-timeout'};
-    if (!process.get_if_exited() || process.get_exit_status() !== 0)
+    }
+    const exited = process.get_if_exited();
+    const exitStatus = exited ? process.get_exit_status() : null;
+    terminateProcessGroup(process, null, processGroupId);
+    if (!exited || exitStatus !== 0)
         return {
             ok: false,
             error: 'browser-launch-failed',
-            exitStatus: process.get_if_exited()
-                ? process.get_exit_status()
-                : null,
+            exitStatus,
         };
     return {ok: true};
 }
@@ -401,17 +655,8 @@ function userUnitIsActive(unitName) {
     if (!systemctl)
         return false;
 
-    try {
-        const [, , , status] = GLib.spawn_sync(
-            null,
-            [systemctl, '--user', 'is-active', '--quiet', unitName],
-            null,
-            GLib.SpawnFlags.SEARCH_PATH,
-            null);
-        return status === 0;
-    } catch (_) {
-        return false;
-    }
+    return runQuiet(
+        [systemctl, '--user', 'is-active', '--quiet', unitName], 5000).ok;
 }
 
 function coalescedLaunch() {
@@ -421,17 +666,31 @@ function coalescedLaunch() {
 }
 
 function launchProcess(argv) {
+    let process = null;
+    let processGroupId = null;
     try {
-        const process = new Gio.Subprocess({
-            argv,
+        const processArgv = processGroupArguments(argv);
+        if (!processArgv)
+            return {ok: false, error: 'browser-launcher-unavailable'};
+        process = new Gio.Subprocess({
+            argv: processArgv,
             flags: Gio.SubprocessFlags.STDIN_PIPE |
                 Gio.SubprocessFlags.STDOUT_SILENCE |
                 Gio.SubprocessFlags.STDERR_SILENCE,
         });
         process.init(null);
+        processGroupId = Number(process.get_identifier());
         process.get_stdin_pipe().close(null);
-        return waitForProcess(process);
+        return waitForProcess(process, processGroupId);
     } catch (_) {
+        if (process) {
+            terminateProcessGroup(process, null, processGroupId);
+            try {
+                process.wait(null);
+            } catch (_) {
+                // There may be no child left to reap.
+            }
+        }
         return {ok: false, error: 'browser-launcher-unavailable'};
     }
 }
@@ -530,7 +789,10 @@ var readConfig = readConfig;
 var isFlatpakConfig = isFlatpakConfig;
 var launchThroughUserManager = launchThroughUserManager;
 var launchArguments = launchArguments;
+var hasConfiguredBrowser = hasConfiguredBrowser;
 var reauthenticationUnitName = reauthenticationUnitName;
+var runProcess = runProcess;
+var runQuiet = runQuiet;
 var flatpakInstalled = () => {
     const executable = GLib.find_program_in_path(FLATPAK_EXECUTABLE_NAME);
     return executable !== null && flatpakAppInstalled(executable);

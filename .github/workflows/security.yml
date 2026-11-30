@@ -1,0 +1,85 @@
+name: Security analysis
+
+on:
+  push:
+    branches:
+      - main
+  pull_request: {}
+  schedule:
+    - cron: "37 3 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks:
+    name: Gitleaks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan for secrets
+        run: |
+          set -eu
+          # zricethezav/gitleaks:v8.30.1
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --workdir /src \
+            docker.io/zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            detect --source /src --config /src/gitleaks.toml \
+            --redact --no-banner --log-level error --exit-code 1
+
+  semgrep:
+    name: Semgrep
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Run Semgrep Community Edition
+        run: |
+          set -eu
+          semgrep_output="$(mktemp)"
+          trap 'rm -f "$semgrep_output"' EXIT
+          # docker.io/semgrep/semgrep:1.187.0
+          if docker run --rm \
+              --volume "$GITHUB_WORKSPACE:/src:ro" \
+              --workdir /src \
+              docker.io/semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 \
+              semgrep scan --config p/default --error --metrics=off --quiet \
+              >"$semgrep_output" 2>&1; then
+            exit 0
+          fi
+          printf '%s\n' \
+            'Semgrep found findings or could not complete; inspect the failed job without exposing scan output.' >&2
+          exit 1
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Audit workflow security
+        run: |
+          set -eu
+          # ghcr.io/zizmorcore/zizmor:1.12.1
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace:ro" \
+            --workdir /workspace \
+            ghcr.io/zizmorcore/zizmor@sha256:863597f69a59c70538efa2a6589cf3162734d17a818c0f00bbc36fe98133283c \
+            --no-online-audits --format=github -- .github/workflows

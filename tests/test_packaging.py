@@ -580,12 +580,23 @@ class StaticValidationTests(unittest.TestCase):
                         "presentation.js",
                         "stylesheet.css",
                         "assets/widget-usage-symbolic.svg",
+                        "LICENSE",
                     },
                 )
                 self.assertEqual(
                     archive.read("assets/widget-usage-symbolic.svg"),
                     (ROOT / "extension/assets/widget-usage-symbolic.svg").read_bytes(),
                 )
+                self.assertEqual(
+                    archive.read("LICENSE"),
+                    (ROOT / "LICENSE").read_bytes(),
+                )
+
+    def test_repository_license_is_mit_with_current_copyright(self):
+        license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("MIT License", license_text)
+        self.assertIn("Copyright (c) 2026 Rafael Sotero", license_text)
+        self.assertIn("THE SOFTWARE IS PROVIDED", license_text)
 
     def test_systemd_unit_is_accepted_when_gjs_is_available(self):
         analyzer = shutil.which("systemd-analyze")

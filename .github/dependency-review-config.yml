@@ -1,0 +1,5 @@
+fail-on-severity: moderate
+license-check: true
+vulnerability-check: true
+show-openssf-scorecard: true
+warn-on-openssf-scorecard-level: 3
