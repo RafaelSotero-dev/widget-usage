@@ -34,6 +34,12 @@ jobs:
         with:
           node-version: "22.x"
 
+      - name: Install GJS for installer tests
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes gjs
+
       - name: Check JavaScript syntax
         run: |
           set -eu
@@ -135,4 +141,6 @@ jobs:
             go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
 
       - name: Check workflows
-        run: "$RUNNER_TEMP/bin/actionlint"
+        run: |
+          set -eu
+          "$RUNNER_TEMP/bin/actionlint"
