@@ -41,6 +41,13 @@ const BRAVE_EXECUTABLE_NAMES = new Set([
 ]);
 const PROCESS_GROUP_LAUNCHER_PATHS = ['/usr/bin/setsid', '/bin/setsid'];
 const PROCESS_GROUP_KILL_PATHS = ['/usr/bin/kill', '/bin/kill'];
+/*
+ * runProcess() and waitForProcess() use nested main loops.  A service signal
+ * can stop the outer loop while one of these operations is still waiting, so
+ * keep a cancellation handle for every active child operation.
+ */
+const activeOperations = new Set();
+let cancellationRequested = false;
 
 /*
  * GJS's Gio.SubprocessLauncher does not expose a child-setup hook on the
@@ -71,6 +78,17 @@ function processGroupArguments(argv) {
     return launcher ? [launcher, ...argv] : null;
 }
 
+function cancelActiveProcesses() {
+    cancellationRequested = true;
+    for (const operation of [...activeOperations]) {
+        try {
+            operation.cancel();
+        } catch (_) {
+            // The operation may have completed while the set was copied.
+        }
+    }
+}
+
 /*
  * Run fixed helper commands without allowing a broken helper to block the
  * service forever.  Output is captured only for the Secret Service lookup
@@ -78,6 +96,8 @@ function processGroupArguments(argv) {
  */
 function runProcess(
     argv, timeoutMilliseconds, captureOutput = false, maxOutputBytes = 16 * 1024 + 1) {
+    if (cancellationRequested)
+        return {ok: false, output: null, timedOut: false, outputTooLarge: false};
     let process = null;
     let processGroupId = null;
     let cancellable = null;
@@ -91,6 +111,7 @@ function runProcess(
     const outputBytes = [];
     let outputSize = 0;
     const processArgv = processGroupArguments(argv);
+    let operation = null;
     if (!processArgv)
         return {ok: false, output: null, timedOut: false, outputTooLarge: false};
 
@@ -108,6 +129,12 @@ function runProcess(
         const stopProcess = () => {
             terminateProcessGroup(process, cancellable, processGroupId);
         };
+        operation = {
+            cancel: () => {
+                stopProcess();
+            },
+        };
+        activeOperations.add(operation);
         const maybeQuit = () => {
             if (processDone && outputDone)
                 loop.quit();
@@ -127,7 +154,7 @@ function runProcess(
             });
 
         try {
-            process.wait_async(cancellable, (_process, result) => {
+            process.wait_async(null, (_process, result) => {
                 if (processDone)
                     return;
                 try {
@@ -187,6 +214,8 @@ function runProcess(
     } catch (_) {
         // The caller receives only a fixed failure result.
     } finally {
+        if (operation)
+            activeOperations.delete(operation);
         if (timeoutId)
             GLib.source_remove(timeoutId);
         if (process) {
@@ -407,6 +436,8 @@ function validateExecutable(path) {
 
 function flatpakAppInstalled(flatpakExecutable) {
     for (const scope of ['--user', '--system']) {
+        if (cancellationRequested)
+            return false;
         const result = runQuiet(
             [flatpakExecutable, 'info', scope, FLATPAK_APP_ID], 5000);
         if (result.ok)
@@ -567,9 +598,21 @@ function graphicalEnvironmentArguments() {
 }
 
 function waitForProcess(process, processGroupId) {
+    if (cancellationRequested) {
+        terminateProcessGroup(process, null, processGroupId);
+        return {ok: false, error: 'browser-launch-cancelled'};
+    }
     const loop = new GLib.MainLoop(null, false);
     let completed = false;
     let timedOut = false;
+    let cancelled = false;
+    const operation = {
+        cancel: () => {
+            cancelled = true;
+            terminateProcessGroup(process, null, processGroupId);
+        },
+    };
+    activeOperations.add(operation);
     let timeoutId = GLib.timeout_add(
         GLib.PRIORITY_DEFAULT,
         LAUNCH_TIMEOUT_MILLISECONDS,
@@ -596,8 +639,12 @@ function waitForProcess(process, processGroupId) {
     });
     loop.run();
 
+    activeOperations.delete(operation);
     if (timeoutId)
         GLib.source_remove(timeoutId);
+    if (cancelled) {
+        return {ok: false, error: 'browser-launch-cancelled'};
+    }
     if (timedOut) {
         terminateProcessGroup(process, null, processGroupId);
         try {
@@ -666,6 +713,8 @@ function coalescedLaunch() {
 }
 
 function launchProcess(argv) {
+    if (cancellationRequested)
+        return {ok: false, error: 'browser-launch-cancelled'};
     let process = null;
     let processGroupId = null;
     try {
@@ -696,6 +745,8 @@ function launchProcess(argv) {
 }
 
 function launchThroughUserManager(argv, profileDirectory = null) {
+    if (cancellationRequested)
+        return {ok: false, error: 'browser-launch-cancelled'};
     const systemdRun = GLib.find_program_in_path(USER_MANAGER_EXECUTABLE_NAME);
     if (!systemdRun)
         return {ok: false, error: 'browser-launcher-unavailable'};
@@ -707,6 +758,8 @@ function launchThroughUserManager(argv, profileDirectory = null) {
     // name and flock below close the race between independent processes.
     if (userUnitIsActive(unitName))
         return coalescedLaunch();
+    if (cancellationRequested)
+        return {ok: false, error: 'browser-launch-cancelled'};
 
     // A transient user service leaves this restricted monitor service's mount
     // namespace and cgroup before starting the GUI.  The browser still runs
@@ -772,6 +825,8 @@ function launchArguments(config) {
 }
 
 function launch() {
+    if (cancellationRequested)
+        return {ok: false, error: 'browser-launch-cancelled'};
     const config = readConfig();
     if (!config)
         return {ok: false, error: 'browser-not-configured'};
@@ -793,7 +848,10 @@ var hasConfiguredBrowser = hasConfiguredBrowser;
 var reauthenticationUnitName = reauthenticationUnitName;
 var runProcess = runProcess;
 var runQuiet = runQuiet;
+var cancelActiveProcesses = cancelActiveProcesses;
 var flatpakInstalled = () => {
+    if (cancellationRequested)
+        return false;
     const executable = GLib.find_program_in_path(FLATPAK_EXECUTABLE_NAME);
     return executable !== null && flatpakAppInstalled(executable);
 };

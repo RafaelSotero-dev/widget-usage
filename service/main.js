@@ -41,16 +41,6 @@ const stateDir = GLib.build_filenamev([GLib.get_user_state_dir(), 'widget-usage'
 const socketPaths = [
     GLib.build_filenamev([runtimeDir, SOCKET_NAME]),
 ];
-try {
-    if (BrowserLauncher.flatpakInstalled()) {
-        socketPaths.push(GLib.build_filenamev([
-            BrowserLauncher.flatpakSocketDirectory(),
-            SOCKET_NAME,
-        ]));
-    }
-} catch (_) {
-    // A missing Flatpak installation must not prevent the normal socket.
-}
 const cachePath = GLib.build_filenamev([stateDir, 'state.json']);
 
 let state = {
@@ -538,10 +528,29 @@ function handleConnection(_listener, connection) {
     return true;
 }
 
+function configureFlatpakSocket() {
+    if (stopping)
+        return false;
+    try {
+        if (BrowserLauncher.flatpakInstalled()) {
+            if (stopping)
+                return false;
+            socketPaths.push(GLib.build_filenamev([
+                BrowserLauncher.flatpakSocketDirectory(),
+                SOCKET_NAME,
+            ]));
+        }
+    } catch (_) {
+        // A missing Flatpak installation must not prevent the normal socket.
+    }
+    return !stopping;
+}
+
 function stop() {
     if (stopping)
         return GLib.SOURCE_REMOVE;
     stopping = true;
+    BrowserLauncher.cancelActiveProcesses();
     cancelSchedule();
     refreshGate.stop();
     if (requestCancellable) {
@@ -616,8 +625,12 @@ function addUnixSignal(priority, signalNumber, callback) {
 }
 
 function start() {
+    if (stopping)
+        return;
     ensureDirectory(runtimeDir);
     ensureDirectory(stateDir);
+    if (!configureFlatpakSocket() || stopping)
+        return;
     for (let index = socketPaths.length - 1; index > 0; index--) {
         try {
             ensureDirectory(GLib.path_get_dirname(socketPaths[index]));
@@ -654,5 +667,8 @@ mainLoop = new GLib.MainLoop(null, false);
 addUnixSignal(GLib.PRIORITY_DEFAULT, 2, stop);
 addUnixSignal(GLib.PRIORITY_DEFAULT, 15, stop);
 start();
-mainLoop.run();
+// start() performs the initial credential lookup synchronously.  A signal
+// received during that nested loop may already have stopped the service.
+if (!stopping)
+    mainLoop.run();
 stop();

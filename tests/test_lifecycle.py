@@ -57,8 +57,10 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            # Keep the initial synchronous helper loop active while the
+            # socket and pending client are exercised.
             environment, runtime = self._service_environment(
-                root, "#!/bin/sh\nexit 1\n")
+                root, "#!/bin/sh\nexec sleep 30\n")
             process = subprocess.Popen(
                 [gjs, str(ROOT / "service/main.js")],
                 cwd=ROOT,
@@ -96,6 +98,87 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                     process.kill()
                     process.wait(timeout=5)
                 close_process_stderr(process, stderr_capture)
+
+    def _assert_flatpak_probe_shutdown(self, termination_signal):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            environment, runtime = self._service_environment(
+                root, "#!/bin/sh\nexit 1\n")
+            probe_pid_path = root / "flatpak-probe.pid"
+            child_pid_path = root / "flatpak-probe-child.pid"
+            flatpak = root / "bin" / "flatpak"
+            flatpak.write_text(
+                "#!/bin/sh\n"
+                f"echo $$ > {probe_pid_path}\n"
+                f"sleep 30 & echo $! > {child_pid_path}\n"
+                "wait\n",
+                encoding="utf-8")
+            flatpak.chmod(0o700)
+            process = subprocess.Popen(
+                [gjs, str(ROOT / "service/main.js")],
+                cwd=ROOT,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            stderr_capture = BoundedStderr(process.stderr)
+            probe_pids = []
+            try:
+                for _ in range(100):
+                    if probe_pid_path.exists() and child_pid_path.exists():
+                        break
+                    if process.poll() is not None:
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited before Flatpak probe started"))
+                    time.sleep(0.05)
+                self.assertTrue(probe_pid_path.exists())
+                self.assertTrue(child_pid_path.exists())
+                probe_pids = [
+                    int(probe_pid_path.read_text(encoding="ascii")),
+                    int(child_pid_path.read_text(encoding="ascii")),
+                ]
+                self.assertEqual(os.getpgid(probe_pids[1]), probe_pids[0])
+
+                process.send_signal(termination_signal)
+                process.wait(timeout=5)
+                self.assertEqual(process.returncode, 0)
+                socket_path = runtime / "widget-usage" / "widget-usage.sock"
+                self.assertFalse(socket_path.exists())
+                for pid in probe_pids:
+                    running = True
+                    for _ in range(20):
+                        try:
+                            status = Path(f"/proc/{pid}/stat").read_text(
+                                encoding="ascii").split()
+                            if status[2] == "Z":
+                                running = False
+                                break
+                        except FileNotFoundError:
+                            running = False
+                            break
+                        time.sleep(0.05)
+                    self.assertFalse(running)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                for pid in probe_pids:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                close_process_stderr(process, stderr_capture)
+
+    def test_sigterm_during_flatpak_probe_closes_probe_group(self):
+        self._assert_flatpak_probe_shutdown(signal.SIGTERM)
+
+    def test_sigint_during_flatpak_probe_closes_probe_group(self):
+        self._assert_flatpak_probe_shutdown(signal.SIGINT)
 
     def test_service_rejects_oversized_ipc_frame_before_json_parsing(self):
         gjs = shutil.which("gjs")
@@ -298,9 +381,11 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
             brave = binary / "brave"
             brave.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             brave.chmod(0o700)
+            launcher_started = root / "launcher-started"
             systemd_run = binary / "systemd-run"
             systemd_run.write_text(
-                "#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+                f"#!/bin/sh\ntouch {launcher_started}\nexec sleep 30\n",
+                encoding="utf-8")
             systemd_run.chmod(0o700)
             profile = home / ".config/widget-usage/profiles/brave"
             profile.mkdir(mode=0o700, parents=True)
@@ -360,6 +445,15 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                     b'{"ok":true,"state":'
                     b'{"status":"manual-reauthentication-started"}}\n',
                 )
+                for _ in range(100):
+                    if launcher_started.exists():
+                        break
+                    if process.poll() is not None:
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited before starting launcher"))
+                    time.sleep(0.01)
+                self.assertTrue(launcher_started.exists())
             finally:
                 if process.poll() is None:
                     process.terminate()
