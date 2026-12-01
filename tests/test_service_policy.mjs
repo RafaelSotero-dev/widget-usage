@@ -127,3 +127,11 @@ test('doubles transient retry delay without exceeding the cap', () => {
     assert.equal(policy.nextBackoff(1800), 1800);
     assert.equal(policy.nextBackoff(30 * 60), 30 * 60);
 });
+
+test('retries a temporarily unavailable saved credential with bounded backoff', () => {
+    assert.equal(policy.INITIAL_CREDENTIAL_RETRY_SECONDS, 5);
+    assert.equal(policy.nextCredentialRetry(5), 10);
+    assert.equal(policy.nextCredentialRetry(10), 20);
+    assert.equal(policy.nextCredentialRetry(60), 120);
+    assert.equal(policy.nextCredentialRetry(120), 120);
+});

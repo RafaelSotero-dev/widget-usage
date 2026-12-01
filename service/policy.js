@@ -8,6 +8,8 @@
 
 var INTERVAL_SECONDS = 120;
 var MAX_BACKOFF_SECONDS = 30 * 60;
+var INITIAL_CREDENTIAL_RETRY_SECONDS = 5;
+var MAX_CREDENTIAL_RETRY_SECONDS = INTERVAL_SECONDS;
 var MAX_TOKEN_BYTES = 16 * 1024;
 var MAX_RESPONSE_BYTES = 256 * 1024;
 var MAX_IPC_FRAME_BYTES = 4096;
@@ -184,4 +186,16 @@ function isValidIpcMessage(message) {
 
 function nextBackoff(current) {
     return Math.min(Math.max(current * 2, INTERVAL_SECONDS), MAX_BACKOFF_SECONDS);
+}
+
+/*
+ * The user service can start before the desktop keyring has finished
+ * unlocking. Recheck the saved credential without sending a network request,
+ * using a small, bounded backoff rather than treating that startup race as a
+ * permanent need for manual reauthentication.
+ */
+function nextCredentialRetry(current) {
+    return Math.min(
+        Math.max(current * 2, INITIAL_CREDENTIAL_RETRY_SECONDS),
+        MAX_CREDENTIAL_RETRY_SECONDS);
 }

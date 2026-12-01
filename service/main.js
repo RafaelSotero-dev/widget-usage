@@ -51,6 +51,7 @@ let state = {
     data: null,
 };
 let backoffSeconds = INTERVAL_SECONDS;
+let credentialRetrySeconds = Policy.INITIAL_CREDENTIAL_RETRY_SECONDS;
 let timerId = 0;
 const refreshGate = new Policy.RefreshGate();
 let session;
@@ -267,8 +268,13 @@ function refresh() {
             return;
         }
         finishFailure('no-credentials', 'credentials-unavailable', false);
+        const retryAfter = credentialRetrySeconds;
+        credentialRetrySeconds = Policy.nextCredentialRetry(
+            credentialRetrySeconds);
+        schedule(retryAfter);
         return;
     }
+    credentialRetrySeconds = Policy.INITIAL_CREDENTIAL_RETRY_SECONDS;
 
     const request = Soup.Message.new('GET', ENDPOINT);
     request.request_headers.append('Authorization', `Bearer ${token}`);
@@ -371,6 +377,7 @@ function responseFor(command) {
     if (command === 'credentials-updated') {
         cancelSchedule();
         backoffSeconds = INTERVAL_SECONDS;
+        credentialRetrySeconds = Policy.INITIAL_CREDENTIAL_RETRY_SECONDS;
         refreshGate.credentialsUpdated();
         if (requestCancellable) {
             try {

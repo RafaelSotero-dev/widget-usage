@@ -281,6 +281,54 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                     process.wait(timeout=5)
                 close_process_stderr(process, stderr_capture)
 
+    def test_service_retries_saved_credential_after_startup_keyring_delay(self):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            attempts_path = root / "secret-tool-attempts"
+            helper = (
+                "#!/bin/sh\n"
+                f"attempts={attempts_path}\n"
+                "count=0\n"
+                "[ -f \"$attempts\" ] && count=$(cat \"$attempts\")\n"
+                "count=$((count + 1))\n"
+                "printf '%s' \"$count\" > \"$attempts\"\n"
+                "[ \"$count\" -eq 1 ] && exit 1\n"
+                "printf 'synthetic-access-token'\n"
+            )
+            environment, _runtime = self._service_environment(root, helper)
+            process = subprocess.Popen(
+                [gjs, str(ROOT / "service/main.js")],
+                cwd=ROOT,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            stderr_capture = BoundedStderr(process.stderr)
+            try:
+                for _ in range(140):
+                    if attempts_path.exists() and int(
+                            attempts_path.read_text(encoding="ascii")) >= 2:
+                        break
+                    if process.poll() is not None:
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited while retrying saved credentials"))
+                    time.sleep(0.05)
+                self.assertTrue(attempts_path.exists())
+                self.assertGreaterEqual(
+                    int(attempts_path.read_text(encoding="ascii")), 2,
+                    "service did not retry the saved credential after startup",
+                )
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+                close_process_stderr(process, stderr_capture)
+
     def test_subprocess_output_limit_stops_streaming_helper(self):
         gjs = shutil.which("gjs")
         if not gjs:
