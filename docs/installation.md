@@ -4,6 +4,22 @@ O serviço e a extensão são instalados para o usuário atual, sem `sudo`. A
 reautenticação do Marco 2 somente abre uma página no perfil Brave dedicado; não
 há login, 2FA, CAPTCHA ou transferência automática de token.
 
+## Escopo e privacidade da v1
+
+Esta primeira versão monitora exclusivamente os limites de uso do **ChatGPT e
+Codex**. Ela não oferece chat, administração de conta ou integração com outros
+serviços.
+
+Toda a ferramenta é executada localmente (*self-hosted*): não existe backend do
+Widget Usage, telemetria ou conta de produto. Dados de uso e credenciais não
+são enviados ao projeto ou a terceiros. A única conexão externa é a consulta
+direta do computador do usuário a `chatgpt.com` para obter os limites.
+
+As credenciais ficam exclusivamente no GNOME Keyring da máquina do usuário. O
+aplicativo mantém apenas um cache local, com permissões restritas e dados de
+uso normalizados, para exibir o último estado conhecido. Ele não grava tokens,
+cookies, e-mails, IDs de conta ou respostas brutas.
+
 ## Requisitos
 
 - sessão GNOME com `systemd --user` e `systemd-run`;

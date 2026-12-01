@@ -1,7 +1,7 @@
 {
   "uuid": "widget-usage@local",
   "name": "Widget Usage",
-  "description": "Displays locally collected ChatGPT usage limits.",
+  "description": "Locally monitors ChatGPT and Codex usage limits.",
   "version": 1,
   "shell-version": ["45", "46", "47", "51"]
 }

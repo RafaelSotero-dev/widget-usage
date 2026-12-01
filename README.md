@@ -1,9 +1,26 @@
 # Widget Usage
 
-Indicador local para acompanhar os limites de uso do ChatGPT/Codex no painel
-do GNOME Shell. O serviço consulta os limites para uma única conta e o
+Indicador local para acompanhar os limites de uso do **ChatGPT e Codex** no
+painel do GNOME Shell. O serviço consulta os limites para uma única conta e o
 indicador mostra o estado, o último horário de atualização e os dados de uso
 normalizados.
+
+> [!IMPORTANT]
+> **Escopo da v1:** o Widget Usage oferece suporte exclusivamente aos limites
+> de uso do ChatGPT e Codex. Não é um cliente de chat, não gerencia a conta e
+> não integra outros serviços ou provedores.
+
+> [!IMPORTANT]
+> **Privacidade e execução local:** o Widget Usage é totalmente local
+> (*self-hosted*). Não há servidor do projeto, conta de produto, telemetria ou
+> envio de dados de uso e credenciais para terceiros. A única comunicação
+> externa é a consulta direta do seu computador a `chatgpt.com` para obter os
+> limites.
+
+> As credenciais permanecem no GNOME Keyring da sua própria máquina. Para
+> exibir o indicador durante indisponibilidades, o aplicativo mantém somente um
+> cache local, restrito e normalizado dos limites; ele não grava tokens,
+> cookies, e-mails, IDs de conta nem respostas brutas.
 
 ## Licença
 
@@ -90,8 +107,13 @@ consulte [`docs/installation.md`](docs/installation.md).
 
 ## Segurança e privacidade
 
+- O Widget Usage não possui backend nem coleta telemetria: dados de uso e
+  credenciais não são enviados ao projeto ou a terceiros.
 - O token é transferido somente após o clique explícito na extensão do Brave e
   é armazenado exclusivamente no GNOME Keyring/libsecret.
+- O cache de limites é local, possui permissões restritas e contém apenas os
+  campos normalizados necessários para o indicador; não contém credenciais ou
+  respostas brutas.
 - Tokens, cookies, cabeçalhos de autorização, e-mails, IDs de conta e
   respostas brutas não são gravados em logs, configuração ou cache.
 - A extensão não lê nem armazena cookies; o perfil dedicado do Brave pode
