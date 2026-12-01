@@ -303,6 +303,8 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
             root = Path(temporary)
             environment, runtime = self._service_environment(
                 root, "#!/bin/sh\nexec sleep 30\n")
+            address, owner, daemon_pid = self._start_secret_service_bus()
+            environment["DBUS_SESSION_BUS_ADDRESS"] = address
             process = subprocess.Popen(
                 [gjs, str(ROOT / "service/main.js")],
                 cwd=ROOT,
@@ -347,6 +349,7 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                     process.terminate()
                     process.wait(timeout=5)
                 close_process_stderr(process, stderr_capture)
+                self._stop_secret_service_bus(owner, daemon_pid)
 
     def test_service_retries_saved_credential_after_startup_keyring_delay(self):
         gjs = shutil.which("gjs")
