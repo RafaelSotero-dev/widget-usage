@@ -18,6 +18,7 @@ const Policy = imports.policy;
 const BrowserLauncher = imports.browser_launcher;
 
 const ENDPOINT = 'https://chatgpt.com/backend-api/wham/usage';
+const SECRET_SERVICE_NAME = 'org.freedesktop.secrets';
 const INTERVAL_SECONDS = Policy.INTERVAL_SECONDS;
 const SOCKET_NAME = 'widget-usage.sock';
 const SECRET_ARGS = ['application', 'widget-usage', 'purpose', 'access-token'];
@@ -61,6 +62,8 @@ let mainLoop;
 let stopping = false;
 let reauthenticationPending = false;
 const activeConnections = new Set();
+let secretServiceAvailable = false;
+let secretServiceWatchId = 0;
 
 function ensureDirectory(path) {
     GLib.mkdir_with_parents(path, 0o700);
@@ -140,6 +143,37 @@ function readToken() {
         return null;
     const token = result.output.trim();
     return Policy.isValidAccessToken(token) ? token : null;
+}
+
+/*
+ * The GNOME user session can launch this service before the keyring owns its
+ * D-Bus name. Watching the Secret Service makes the first credential lookup
+ * event-driven, instead of racing the keyring during session startup. AUTO_START
+ * permits the session's configured Secret Service to activate normally; this
+ * does not access a credential or perform a network request.
+ */
+function watchSecretService() {
+    if (stopping || secretServiceWatchId)
+        return;
+    try {
+        secretServiceWatchId = Gio.bus_watch_name(
+            Gio.BusType.SESSION,
+            SECRET_SERVICE_NAME,
+            Gio.BusNameWatcherFlags.AUTO_START,
+            () => {
+                if (stopping)
+                    return;
+                secretServiceAvailable = true;
+                credentialRetrySeconds = Policy.INITIAL_CREDENTIAL_RETRY_SECONDS;
+                refresh();
+            },
+            () => {
+                secretServiceAvailable = false;
+            });
+    } catch (_) {
+        // Without the session bus, no credential lookup is attempted.
+        secretServiceAvailable = false;
+    }
 }
 
 function schedule(seconds) {
@@ -255,7 +289,7 @@ function queueReauthentication() {
 }
 
 function refresh() {
-    if (stopping || !session)
+    if (stopping || !session || !secretServiceAvailable)
         return;
     const requestEpoch = refreshGate.begin();
     if (requestEpoch === null)
@@ -557,6 +591,11 @@ function stop() {
     if (stopping)
         return GLib.SOURCE_REMOVE;
     stopping = true;
+    if (secretServiceWatchId) {
+        Gio.bus_unwatch_name(secretServiceWatchId);
+        secretServiceWatchId = 0;
+    }
+    secretServiceAvailable = false;
     BrowserLauncher.cancelActiveProcesses();
     cancelSchedule();
     refreshGate.stop();
@@ -667,7 +706,7 @@ function start() {
     listener.start();
     session = new Soup.Session();
     session.set_proxy_resolver(Gio.SimpleProxyResolver.new('direct://', null));
-    refresh();
+    watchSecretService();
 }
 
 mainLoop = new GLib.MainLoop(null, false);
