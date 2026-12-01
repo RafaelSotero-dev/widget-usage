@@ -568,6 +568,14 @@ class StaticValidationTests(unittest.TestCase):
         self.assertTrue(set(versions).issubset({"45", "46", "47", "51"}))
         self.assertTrue({"45", "46", "47", "51"}.issubset(set(versions)))
 
+    def test_service_waits_for_secret_service_before_reading_credentials(self):
+        source = (ROOT / "service/main.js").read_text(encoding="utf-8")
+        self.assertIn("const SECRET_SERVICE_NAME = 'org.freedesktop.secrets'", source)
+        self.assertIn("Gio.bus_watch_name(", source)
+        self.assertIn("Gio.BusNameWatcherFlags.AUTO_START", source)
+        self.assertIn("if (stopping || !session || !secretServiceAvailable)", source)
+        self.assertIn("watchSecretService();", source)
+
     def test_gnome_extension_can_be_packed(self):
         packer = shutil.which("gnome-extensions")
         if not packer:

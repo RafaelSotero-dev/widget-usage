@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -49,6 +50,72 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
             "XDG_STATE_HOME": str(state),
         })
         return environment, runtime
+
+    def _start_secret_service_bus(self):
+        dbus_daemon = shutil.which("dbus-daemon")
+        gjs = shutil.which("gjs")
+        if not dbus_daemon or not gjs:
+            self.skipTest("dbus-daemon and gjs are required")
+
+        daemon = subprocess.run(
+            [
+                dbus_daemon,
+                "--session",
+                "--fork",
+                "--print-address=1",
+                "--print-pid=1",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        address, pid = daemon.stdout.splitlines()
+        environment = os.environ.copy()
+        environment["DBUS_SESSION_BUS_ADDRESS"] = address
+        owner = subprocess.Popen(
+            [
+                gjs,
+                "-c",
+                (
+                    "const {Gio, GLib} = imports.gi;"
+                    "const loop = new GLib.MainLoop(null, false);"
+                    "Gio.bus_own_name(Gio.BusType.SESSION,"
+                    "'org.freedesktop.secrets',Gio.BusNameOwnerFlags.NONE,"
+                    "() => print('ready'),null,null);"
+                    "loop.run();"
+                ),
+            ],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            readable, _, _ = select.select([owner.stdout], [], [], 5)
+            self.assertTrue(readable, "Secret Service test bus did not start")
+            self.assertEqual(owner.stdout.readline().strip(), "ready")
+            return address, owner, int(pid)
+        except Exception:
+            if owner.poll() is None:
+                owner.kill()
+                owner.wait(timeout=5)
+            if owner.stdout is not None:
+                owner.stdout.close()
+            os.kill(int(pid), signal.SIGTERM)
+            raise
+
+    def _stop_secret_service_bus(self, owner, daemon_pid):
+        if owner.poll() is None:
+            owner.terminate()
+            owner.wait(timeout=5)
+        if owner.stdout is not None:
+            owner.stdout.close()
+        try:
+            os.kill(daemon_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
     def test_gjs_service_closes_socket_and_pending_client_on_sigterm(self):
         gjs = shutil.which("gjs")
@@ -236,6 +303,8 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
             root = Path(temporary)
             environment, runtime = self._service_environment(
                 root, "#!/bin/sh\nexec sleep 30\n")
+            address, owner, daemon_pid = self._start_secret_service_bus()
+            environment["DBUS_SESSION_BUS_ADDRESS"] = address
             process = subprocess.Popen(
                 [gjs, str(ROOT / "service/main.js")],
                 cwd=ROOT,
@@ -280,6 +349,58 @@ class LifecycleAndGuardrailTests(unittest.TestCase):
                     process.terminate()
                     process.wait(timeout=5)
                 close_process_stderr(process, stderr_capture)
+                self._stop_secret_service_bus(owner, daemon_pid)
+
+    def test_service_retries_saved_credential_after_startup_keyring_delay(self):
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs is required")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            attempts_path = root / "secret-tool-attempts"
+            helper = (
+                "#!/bin/sh\n"
+                f"attempts={attempts_path}\n"
+                "count=0\n"
+                "[ -f \"$attempts\" ] && count=$(cat \"$attempts\")\n"
+                "count=$((count + 1))\n"
+                "printf '%s' \"$count\" > \"$attempts\"\n"
+                "[ \"$count\" -eq 1 ] && exit 1\n"
+                "printf 'synthetic-access-token'\n"
+            )
+            environment, _runtime = self._service_environment(root, helper)
+            address, owner, daemon_pid = self._start_secret_service_bus()
+            environment["DBUS_SESSION_BUS_ADDRESS"] = address
+            process = subprocess.Popen(
+                [gjs, str(ROOT / "service/main.js")],
+                cwd=ROOT,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            stderr_capture = BoundedStderr(process.stderr)
+            try:
+                for _ in range(140):
+                    if attempts_path.exists() and int(
+                            attempts_path.read_text(encoding="ascii")) >= 2:
+                        break
+                    if process.poll() is not None:
+                        self.fail(gjs_process_failure(
+                            process, stderr_capture,
+                            "service exited while retrying saved credentials"))
+                    time.sleep(0.05)
+                self.assertTrue(attempts_path.exists())
+                self.assertGreaterEqual(
+                    int(attempts_path.read_text(encoding="ascii")), 2,
+                    "service did not retry the saved credential after startup",
+                )
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+                close_process_stderr(process, stderr_capture)
+                self._stop_secret_service_bus(owner, daemon_pid)
 
     def test_subprocess_output_limit_stops_streaming_helper(self):
         gjs = shutil.which("gjs")
